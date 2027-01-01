@@ -1,0 +1,28 @@
+services:
+  taskey:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOST: 0.0.0.0
+      DB_PATH: /app/data/todo.db
+      # Публичный адрес, по которому пользователи открывают приложение.
+      APP_URL: ${PUBLIC_APP_URL:-http://localhost:3000}
+      # Обязательный секрет: минимум 32 случайных байта.
+      APP_SECRET: ${APP_SECRET:?Задайте APP_SECRET в .env (например: node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))")}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-Taskey <no-reply@taskey.local>}
+    volumes:
+      - taskey-data:/app/data
+
+volumes:
+  taskey-data:
