@@ -108,10 +108,10 @@ export function getInitial(email: string): string {
   return email.trim().charAt(0).toUpperCase() || '?';
 }
 
-export function roleLabel(role: 'owner' | 'editor' | 'viewer'): string {
+export function roleLabel(role: 'owner' | 'parent' | 'guest'): string {
   if (role === 'owner') return 'Владелец';
-  if (role === 'editor') return 'Редактор';
-  return 'Только просмотр';
+  if (role === 'parent') return 'Родитель';
+  return 'Гость';
 }
 
 export function safeRedirect(from: unknown): string {

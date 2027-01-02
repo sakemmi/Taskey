@@ -11,7 +11,7 @@ export function Spinner({ className, label }: { className?: string; label?: stri
   );
 }
 
-export function FullPageLoader({ label = 'Загружаем Taskey…' }: { label?: string }) {
+export function FullPageLoader({ label = 'Загружаем Taski…' }: { label?: string }) {
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-paper px-6" role="status">
       <LogoMark className="h-12 w-12 rounded-2xl" />

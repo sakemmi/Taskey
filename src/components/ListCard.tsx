@@ -5,7 +5,6 @@ import type { DraggableAttributes, DraggableSyntheticListeners } from '@dnd-kit/
 import {
   ArrowUpRight,
   Clock3,
-  Eye,
   FolderKanban,
   GripVertical,
   Pencil,
@@ -65,18 +64,9 @@ export function ListCard({
         </span>
 
         {shared ? (
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-bold',
-              list.role === 'editor' ? 'bg-forest-soft text-forest' : 'bg-blue-soft text-blue',
-            )}
-          >
-            {list.role === 'editor' ? (
-              <PenLine size={12} aria-hidden="true" />
-            ) : (
-              <Eye size={12} aria-hidden="true" />
-            )}
-            {list.role === 'editor' ? 'Редактор' : 'Только просмотр'}
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-forest-soft px-2.5 py-1.5 text-[11px] font-bold text-forest">
+            <PenLine size={12} aria-hidden="true" />
+            Права родителя
           </span>
         ) : (
           <div className="flex items-center gap-0.5">

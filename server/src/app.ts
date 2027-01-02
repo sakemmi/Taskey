@@ -9,8 +9,9 @@ import type { Db } from './db/index.js';
 import type { Mailer } from './mailer.js';
 import { errorHandler, apiNotFound } from './middleware/error.js';
 import { createOriginGuard } from './middleware/origin.js';
-import { createAccessRouter, createListsRouter } from './routes/listRoutes.js';
+import { createListsRouter } from './routes/listRoutes.js';
 import { createAuthRouter } from './routes/authRoutes.js';
+import { createInviteRouter } from './routes/inviteRoutes.js';
 import { AuthService } from './services/authService.js';
 import { ListService } from './services/listService.js';
 import { TaskService } from './services/taskService.js';
@@ -100,7 +101,7 @@ export function createApp(options: CreateAppOptions): AppInstance {
     }),
   );
   app.use('/api/lists', createListsRouter({ authService, listService, taskService }));
-  app.use('/api/access', createAccessRouter({ authService, listService }));
+  app.use('/api/invites', createInviteRouter({ authService, listService, taskService }));
   app.use('/api', apiNotFound);
 
   const staticDir = options.staticDir ?? null;

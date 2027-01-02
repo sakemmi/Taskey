@@ -20,8 +20,9 @@ import {
   Eye,
   FolderKanban,
   FolderPlus,
-  KeyRound,
+  Link2,
   ListChecks,
+  PenLine,
   Plus,
   RefreshCw,
   Timer,
@@ -249,11 +250,11 @@ export function DashboardPage() {
     { label: 'Выполнено', value: loading && !data ? '—' : summary.done, icon: CheckCircle2, tone: 'bg-lime-soft text-forest' },
     { label: 'Осталось', value: loading && !data ? '—' : summary.todo, icon: Timer, tone: 'bg-sun-soft text-sun-strong' },
     {
-      label: 'По ключу',
+      label: 'По ссылке',
       value: loading && !data ? '—' : summary.shared,
-      icon: KeyRound,
+      icon: Link2,
       tone: 'bg-violet-soft text-violet',
-      title: 'Списки, к которым вы подключились по Parent Key или Share Key',
+      title: 'Списки, к которым вы получили права родителя по ссылке',
     },
   ];
 
@@ -279,17 +280,14 @@ export function DashboardPage() {
               Задачи под вашим контролем<span className="text-lime">.</span>
             </h1>
             <p className="mt-4 max-w-xl text-[15px] leading-relaxed text-white/70">
-              Собирайте дела в отдельные списки и делитесь ими с помощью ключей. Parent Key открывает
-              редактирование, Share Key — только просмотр. Доступ всегда ограничен одним списком.
+              Собирайте дела в отдельные списки и делитесь ими по ссылке. Гостевая ссылка открывает
+              доску без входа и только для просмотра, ссылка родителя после входа даёт редактирование.
+              Доступ всегда ограничен одним списком.
             </p>
             <div className="mt-7 flex flex-wrap items-center gap-3">
               <Button variant="lime" size="lg" onClick={openCreate}>
                 <Plus size={18} aria-hidden="true" />
                 Новый список
-              </Button>
-              <Button variant="glass" size="lg" onClick={() => navigate('/access')}>
-                <KeyRound size={18} aria-hidden="true" />
-                У меня есть ключ
               </Button>
             </div>
           </div>
@@ -297,15 +295,16 @@ export function DashboardPage() {
           <div className="relative hidden h-[236px] xl:block" aria-hidden="true">
             <div className="absolute left-0 top-0 w-[272px] -rotate-[5deg] rounded-[24px] border border-white/15 bg-white/[0.08] p-5 shadow-[0_28px_50px_-24px_rgba(0,0,0,0.5)] backdrop-blur-md">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-white/55">
-                  Parent Key
+                <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.18em] text-white/55">
+                  <PenLine size={12} aria-hidden="true" />
+                  Ссылка родителя
                 </span>
                 <span className="rounded-full bg-lime/20 px-2.5 py-1 text-[10px] font-bold text-lime">
-                  Редактор
+                  Редактирование
                 </span>
               </div>
-              <div className="mt-4 rounded-xl border border-white/10 bg-black/20 px-3.5 py-3 font-mono text-[13px] tracking-tight text-white/85">
-                pk_7fK2••••••••••••
+              <div className="mt-4 break-all rounded-xl border border-white/10 bg-black/20 px-3.5 py-3 font-mono text-[11px] tracking-tight text-white/85">
+                localhost:5173/invite/7fK2••••••••
               </div>
               <div className="mt-4 flex items-center justify-between border-t border-white/10 pt-4">
                 <div>
@@ -316,13 +315,15 @@ export function DashboardPage() {
             </div>
             <div className="absolute -bottom-2 -right-3 w-[204px] rotate-[5deg] rounded-[20px] border border-white/15 bg-[#164b3a] p-4 shadow-[0_24px_40px_-20px_rgba(0,0,0,0.55)]">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-white/55">
-                  Share Key
+                <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.18em] text-white/55">
+                  <Eye size={12} aria-hidden="true" />
+                  Гостевая ссылка
                 </span>
-                <Eye size={16} className="text-[#b8d9f0]" />
               </div>
-              <p className="mt-3 font-mono text-[13px] text-white/80">sk_9pQ4••••••••••••</p>
-              <p className="mt-2 text-[11px] font-semibold text-[#b8d9f0]">Только просмотр</p>
+              <p className="mt-3 break-all font-mono text-[11px] text-white/80">
+                localhost:5173/invite/9pQ4••••••••
+              </p>
+              <p className="mt-2 text-[11px] font-semibold text-[#b8d9f0]">Только просмотр · без входа</p>
             </div>
           </div>
         </div>
@@ -410,8 +411,8 @@ export function DashboardPage() {
             </div>
             <h3 className="mt-5 text-xl font-extrabold tracking-[-0.025em] text-ink">Создайте первый список</h3>
             <p className="mt-2 max-w-md text-sm leading-relaxed text-ink-soft">
-              Разделите задачи по проектам или сферам жизни. Для каждого списка Taskey автоматически
-              создаст Parent Key и Share Key.
+              Разделите задачи по проектам или сферам жизни. После создания списка вы сможете создать
+              гостевую ссылку или ссылку родителя.
             </p>
             <Button className="mt-6" onClick={openCreate}>
               <Plus size={17} aria-hidden="true" />
@@ -441,15 +442,15 @@ export function DashboardPage() {
         <section aria-labelledby="shared-heading">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-blue/80">Доступ по ключу</p>
+              <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-blue/80">Доступ по ссылке</p>
               <h2 id="shared-heading" className="mt-1.5 flex items-center gap-2.5 text-[26px] font-extrabold tracking-[-0.035em] text-ink sm:text-[30px]">
-                Открытые для меня
+                Списки, открытые мне
                 <span className="rounded-full bg-blue-soft px-2.5 py-1 text-xs font-extrabold tracking-normal text-blue">
                   {shared.length}
                 </span>
               </h2>
             </div>
-            <p className="text-xs text-ink-faint">Списки других владельцев, к которым у вас есть доступ</p>
+            <p className="text-xs text-ink-faint">Списки других владельцев, к которым у вас есть права родителя</p>
           </div>
           <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {shared.map((list) => (
@@ -463,7 +464,7 @@ export function DashboardPage() {
         open={createOpen}
         onClose={closeCreate}
         title="Новый список"
-        description="Дайте списку понятное название. Ключи доступа создадутся автоматически."
+        description="Дайте списку понятное название. Ссылки-приглашения можно создать после открытия списка."
         size="sm"
         preventClose={creating}
         footer={
@@ -539,15 +540,15 @@ export function DashboardPage() {
       <ConfirmDialog
         open={deleteTarget !== null}
         title={deleteTarget ? `Удалить список «${deleteTarget.title}»?` : 'Удалить список?'}
-        description="Список, все его задачи и выданные ключи будут удалены без возможности восстановления."
+        description="Список, все его задачи и выданные ссылки будут удалены без возможности восстановления."
         confirmLabel="Удалить список"
         loading={deleting}
         onConfirm={handleDelete}
         onClose={closeDelete}
       >
         {deleteTarget && deleteTarget.totalTasks > 0
-          ? `В списке ${deleteTarget.totalTasks} ${tasksWord(deleteTarget.totalTasks)}. Пользователи, подключившиеся по ключам, потеряют доступ.`
-          : 'Пользователи, подключившиеся по ключам, потеряют доступ.'}
+          ? `В списке ${deleteTarget.totalTasks} ${tasksWord(deleteTarget.totalTasks)}. Пользователи с правами родителя и гости потеряют доступ.`
+          : 'Пользователи с правами родителя и гости потеряют доступ.'}
       </ConfirmDialog>
     </div>
   );

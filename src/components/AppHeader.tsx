@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { KeyRound, LayoutGrid, LogOut } from 'lucide-react';
+import { LayoutGrid, LogOut } from 'lucide-react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
@@ -42,10 +42,6 @@ export function AppHeader() {
             <LayoutGrid size={16} aria-hidden="true" />
             Мои списки
           </NavLink>
-          <NavLink to="/access" className={navLinkClass}>
-            <KeyRound size={16} aria-hidden="true" />
-            Подключиться по ключу
-          </NavLink>
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2.5">
@@ -78,31 +74,6 @@ export function AppHeader() {
   );
 }
 
-function MobileNav() {
-  const mobileClass = ({ isActive }: { isActive: boolean }): string =>
-    cn(
-      'flex flex-col items-center gap-1 rounded-2xl px-3 py-2 text-[11px] font-semibold transition-colors',
-      isActive ? 'bg-forest-soft text-forest' : 'text-ink-faint hover:text-ink',
-    );
-  return (
-    <nav
-      className="fixed inset-x-0 bottom-0 z-30 border-t border-line/80 bg-surface/95 px-4 pb-[calc(env(safe-area-inset-bottom)+0.5rem)] pt-2 shadow-[0_-12px_40px_-24px_rgba(23,35,29,0.2)] backdrop-blur-xl md:hidden"
-      aria-label="Мобильная навигация"
-    >
-      <div className="mx-auto grid max-w-md grid-cols-2 gap-2">
-        <NavLink to="/" end className={mobileClass}>
-          <LayoutGrid size={20} aria-hidden="true" />
-          Мои списки
-        </NavLink>
-        <NavLink to="/access" className={mobileClass}>
-          <KeyRound size={20} aria-hidden="true" />
-          По ключу
-        </NavLink>
-      </div>
-    </nav>
-  );
-}
-
 export function AppLayout() {
   return (
     <div className="flex min-h-dvh flex-col">
@@ -113,10 +84,9 @@ export function AppLayout() {
         Перейти к содержимому
       </a>
       <AppHeader />
-      <main id="main-content" className="mx-auto w-full max-w-7xl flex-1 px-4 pb-28 pt-6 sm:px-6 sm:pt-8 md:pb-14 lg:px-8">
+      <main id="main-content" className="mx-auto w-full max-w-7xl flex-1 px-4 pb-14 pt-6 sm:px-6 sm:pt-8 lg:px-8">
         <Outlet />
       </main>
-      <MobileNav />
     </div>
   );
 }

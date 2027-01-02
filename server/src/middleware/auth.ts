@@ -2,24 +2,32 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { AppError } from '../errors.js';
 import type { AuthService, SessionInfo } from '../services/authService.js';
 
-export const SESSION_COOKIE = 'taskey_session';
+export const SESSION_COOKIE = 'taski_session';
+// Старое имя cookie принимается, чтобы пользователи не потеряли активные сессии после переименования.
+export const LEGACY_SESSION_COOKIE = 'taskey_session';
 
 export function readSessionToken(req: Request): string | null {
   const header = req.headers.cookie;
   if (!header) return null;
+  let primary: string | null = null;
+  let legacy: string | null = null;
   for (const part of header.split(';')) {
     const separator = part.indexOf('=');
     if (separator < 0) continue;
     const name = part.slice(0, separator).trim();
-    if (name !== SESSION_COOKIE) continue;
+    if (name !== SESSION_COOKIE && name !== LEGACY_SESSION_COOKIE) continue;
     const value = part.slice(separator + 1).trim();
+    let decoded: string | null = null;
     try {
-      return decodeURIComponent(value) || null;
+      decoded = decodeURIComponent(value) || null;
     } catch {
-      return null;
+      decoded = null;
     }
+    if (!decoded) continue;
+    if (name === SESSION_COOKIE && !primary) primary = decoded;
+    if (name === LEGACY_SESSION_COOKIE && !legacy) legacy = decoded;
   }
-  return null;
+  return primary ?? legacy;
 }
 
 export interface AuthContext extends SessionInfo {}

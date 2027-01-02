@@ -122,15 +122,11 @@ export function hashSessionToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export type AccessKeyKind = 'parent' | 'share';
-
 /**
- * Генерирует 256-битный ключ: pk_… (Parent Key) или sk_… (Share Key).
- * Префикс нужен только для выбора колонки поиска и не уменьшает энтропию.
+ * Генерирует 256-битный токен для ссылки-приглашения.
  */
-export function generateAccessKey(kind: AccessKeyKind): string {
-  const prefix = kind === 'parent' ? 'pk' : 'sk';
-  return `${prefix}_${randomBytes(32).toString('base64url')}`;
+export function generateInviteToken(): string {
+  return randomBytes(32).toString('base64url');
 }
 
 function deriveKey(secret: Buffer, info: string): Buffer {
@@ -141,32 +137,33 @@ function deriveKey(secret: Buffer, info: string): Buffer {
 
 /**
  * Криптография приложения:
- *  - HMAC-SHA-256 (pepper) для поиска ключей доступа по отпечатку;
- *  - AES-256-GCM для шифрованной копии ключа, которую видит только владелец;
+ *  - HMAC-SHA-256 (pepper) для поиска ссылок-приглашений по отпечатку;
+ *  - AES-256-GCM для шифрованной копии токена ссылки;
  *  - отдельный производный ключ для каждого назначения (domain separation).
  */
 export class CryptoService {
-  private readonly keyPepper: Buffer;
-  private readonly keyEncryptionKey: Buffer;
+  private readonly tokenPepper: Buffer;
+  private readonly tokenEncryptionKey: Buffer;
 
   constructor(appSecret: string) {
     if (Buffer.byteLength(appSecret, 'utf8') < 32) {
       throw new Error('APP_SECRET must contain at least 32 bytes');
     }
     const root = Buffer.from(appSecret, 'utf8');
-    this.keyPepper = deriveKey(root, 'access-key-lookup-pepper');
-    this.keyEncryptionKey = deriveKey(root, 'access-key-encryption');
+    // Названия info оставлены прежними, чтобы уже созданные данные продолжали расшифровываться.
+    this.tokenPepper = deriveKey(root, 'access-key-lookup-pepper');
+    this.tokenEncryptionKey = deriveKey(root, 'access-key-encryption');
   }
 
-  hashAccessKey(key: string): string {
-    return createHmac('sha256', this.keyPepper).update(key, 'utf8').digest('hex');
+  hashInviteToken(token: string): string {
+    return createHmac('sha256', this.tokenPepper).update(token, 'utf8').digest('hex');
   }
 
-  encryptAccessKey(plainKey: string, aad: string): string {
+  encryptInviteToken(plainToken: string, aad: string): string {
     const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.keyEncryptionKey, iv);
+    const cipher = createCipheriv('aes-256-gcm', this.tokenEncryptionKey, iv);
     cipher.setAAD(Buffer.from(aad, 'utf8'));
-    const ciphertext = Buffer.concat([cipher.update(plainKey, 'utf8'), cipher.final()]);
+    const ciphertext = Buffer.concat([cipher.update(plainToken, 'utf8'), cipher.final()]);
     const tag = cipher.getAuthTag();
     return [
       'v1',
@@ -176,18 +173,18 @@ export class CryptoService {
     ].join('.');
   }
 
-  decryptAccessKey(payload: string, aad: string): string {
+  decryptInviteToken(payload: string, aad: string): string {
     const parts = payload.split('.');
     if (parts.length !== 4 || parts[0] !== 'v1') {
-      throw new Error('Unsupported encrypted key format');
+      throw new Error('Unsupported encrypted token format');
     }
     const iv = Buffer.from(parts[1], 'base64url');
     const tag = Buffer.from(parts[2], 'base64url');
     const ciphertext = Buffer.from(parts[3], 'base64url');
     if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
-      throw new Error('Malformed encrypted key');
+      throw new Error('Malformed encrypted token');
     }
-    const decipher = createDecipheriv('aes-256-gcm', this.keyEncryptionKey, iv);
+    const decipher = createDecipheriv('aes-256-gcm', this.tokenEncryptionKey, iv);
     decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');

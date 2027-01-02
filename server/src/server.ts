@@ -32,7 +32,7 @@ const instance = createApp({
 });
 
 const server = instance.app.listen(config.port, config.host, () => {
-  console.log(`Taskey API и веб-интерфейс: http://${config.host}:${config.port}`);
+  console.log(`Taski API и веб-интерфейс: http://${config.host}:${config.port}`);
   console.log(`База данных: ${config.dbPath}`);
   if (!staticDir) {
     console.log('Режим разработки: интерфейс открывается на http://localhost:5173');

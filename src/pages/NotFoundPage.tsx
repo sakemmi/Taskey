@@ -1,4 +1,4 @@
-import { ArrowLeft, KeyRound } from 'lucide-react';
+import { ArrowLeft } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { buttonClasses } from '../components/Button';
 import { Logo } from '../components/Logo';
@@ -20,17 +20,12 @@ export function NotFoundPage() {
         Страница не найдена
       </h1>
       <p className="mx-auto mt-3 max-w-md text-[15px] leading-relaxed text-ink-soft">
-        Возможно, адрес изменился или в ссылке опечатка. Вернитесь к своим спискам или откройте
-        доступ по ключу.
+        Возможно, адрес изменился или в ссылке опечатка. Вернитесь к своим спискам.
       </p>
       <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
         <Link to="/" className={buttonClasses('primary', 'md')}>
           <ArrowLeft size={16} aria-hidden="true" />
           К моим спискам
-        </Link>
-        <Link to="/access" className={buttonClasses('secondary', 'md')}>
-          <KeyRound size={16} aria-hidden="true" />
-          Ввести ключ
         </Link>
       </div>
     </div>

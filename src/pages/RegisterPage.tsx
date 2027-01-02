@@ -47,7 +47,7 @@ export function RegisterPage() {
     setSubmitting(true);
     try {
       await register(email.trim(), password);
-      success('Аккаунт создан. Добро пожаловать в Taskey!');
+      success('Аккаунт создан. Добро пожаловать в Taski!');
     } catch (caught) {
       setError(errorMessage(caught, 'Не удалось создать аккаунт. Попробуйте ещё раз'));
       setSubmitting(false);
@@ -65,7 +65,7 @@ export function RegisterPage() {
               Создайте аккаунт<span className="text-forest">.</span>
             </>
           }
-          subtitle="Один аккаунт — любое количество списков и два независимых ключа доступа для каждого."
+          subtitle="Один аккаунт — любое количество списков, а для каждого можно создать гостевую ссылку или ссылку родителя."
         />
 
         <form onSubmit={handleSubmit} className="space-y-5" noValidate>

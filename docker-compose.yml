@@ -1,5 +1,5 @@
 services:
-  taskey:
+  taski:
     build: .
     restart: unless-stopped
     ports:
@@ -20,9 +20,9 @@ services:
       SMTP_SECURE: ${SMTP_SECURE:-false}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
-      SMTP_FROM: ${SMTP_FROM:-Taskey <no-reply@taskey.local>}
+      SMTP_FROM: ${SMTP_FROM:-Taski <no-reply@taski.local>}
     volumes:
-      - taskey-data:/app/data
+      - taski-data:/app/data
 
 volumes:
-  taskey-data:
+  taski-data:

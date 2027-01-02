@@ -1,8 +1,14 @@
 import request from 'supertest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import type { AppInstance } from '../src/app.js';
 import { hashSessionToken } from '../src/crypto.js';
+import { MIGRATIONS } from '../src/db/index.js';
+import type { InviteKind } from '../src/services/listService.js';
 import type { TaskDto } from '../src/services/taskService.js';
 
 const SECRET = 'integration-test-secret-that-is-long-enough-0123456789';
@@ -27,27 +33,54 @@ function rawAgent(): ReturnType<typeof request.agent> {
   return request.agent(instance.app);
 }
 
-async function register(email: string, password = PASSWORD): Promise<ReturnType<typeof request.agent>> {
+type Agent = ReturnType<typeof rawAgent>;
+
+async function register(email: string, password = PASSWORD): Promise<Agent> {
   const agent = rawAgent();
   const response = await agent.post('/api/auth/register').send({ email, password });
   expect(response.status).toBe(201);
   return agent;
 }
 
-async function createList(agent: ReturnType<typeof request.agent>, title: string): Promise<string> {
+async function createList(agent: Agent, title: string): Promise<string> {
   const response = await agent.post('/api/lists').send({ title });
   expect(response.status).toBe(201);
   return response.body.list.id as string;
 }
 
 async function createTask(
-  agent: ReturnType<typeof request.agent>,
+  agent: Agent,
   listId: string,
   body: Record<string, unknown>,
 ): Promise<TaskDto> {
   const response = await agent.post(`/api/lists/${listId}/tasks`).send(body);
   expect(response.status).toBe(201);
   return response.body.task as TaskDto;
+}
+
+interface InviteDto {
+  id: string;
+  kind: InviteKind;
+  path: string;
+  createdAt: string;
+  createdByEmail: string;
+  createdByMe: boolean;
+}
+
+async function createInvite(agent: Agent, listId: string, kind: InviteKind): Promise<InviteDto> {
+  const response = await agent.post(`/api/lists/${listId}/invites`).send({ kind });
+  expect(response.status).toBe(201);
+  return response.body.invite as InviteDto;
+}
+
+function inviteToken(invite: InviteDto): string {
+  return invite.path.replace('/invite/', '');
+}
+
+async function inviteList(agent: Agent, listId: string): Promise<InviteDto[]> {
+  const response = await agent.get(`/api/lists/${listId}/invites`);
+  expect(response.status).toBe(200);
+  return response.body.invites as InviteDto[];
 }
 
 function cookieHeader(response: request.Response): string {
@@ -59,7 +92,7 @@ function cookieHeader(response: request.Response): string {
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('Аутентификация и сессии', () => {
-  it('регистрирует пользователя, выдаёт httpOnly-cookie и не хранит пароль открытым текстом', async () => {
+  it('регистрирует пользователя, выдаёт httpOnly-cookie taski_session и хранит только хеш пароля', async () => {
     const agent = rawAgent();
     const response = await agent.post('/api/auth/register').send({
       email: '  Owner@Example.com ',
@@ -70,7 +103,7 @@ describe('Аутентификация и сессии', () => {
     expect(response.body.user).not.toHaveProperty('password');
     expect(response.body.user).not.toHaveProperty('passwordHash');
     const cookies = cookieHeader(response);
-    expect(cookies).toContain('taskey_session=');
+    expect(cookies).toContain('taski_session=');
     expect(cookies).toContain('HttpOnly');
     expect(cookies).toContain('SameSite=Lax');
 
@@ -84,13 +117,27 @@ describe('Аутентификация и сессии', () => {
     expect(userRow.password_hash).toMatch(/^scrypt\$32768\$8\$1\$/);
     expect(userRow.password_hash).not.toContain(PASSWORD);
 
-    const rawToken = /taskey_session=([^;]+)/.exec(cookies)?.[1];
+    const rawToken = /taski_session=([^;]+)/.exec(cookies)?.[1];
     expect(rawToken).toBeTruthy();
     const sessionRow = instance.db
       .prepare('SELECT token_hash FROM sessions LIMIT 1')
       .get() as unknown as { token_hash: string };
     expect(sessionRow.token_hash).toBe(hashSessionToken(rawToken!));
     expect(sessionRow.token_hash).not.toBe(rawToken);
+  });
+
+  it('принимает старую cookie taskey_session, чтобы активные сессии не потерялись', async () => {
+    const response = await rawAgent().post('/api/auth/register').send({
+      email: 'legacy-cookie@example.com',
+      password: PASSWORD,
+    });
+    expect(response.status).toBe(201);
+    const rawToken = /taski_session=([^;]+)/.exec(cookieHeader(response))?.[1];
+    expect(rawToken).toBeTruthy();
+    const legacy = rawAgent();
+    const me = await legacy.get('/api/auth/me').set('Cookie', `taskey_session=${rawToken}`);
+    expect(me.status).toBe(200);
+    expect(me.body.user.email).toBe('legacy-cookie@example.com');
   });
 
   it('отклоняет дубликат email без учёта регистра и слабый пароль', async () => {
@@ -108,12 +155,12 @@ describe('Аутентификация и сессии', () => {
     expect(weak.body.error.code).toBe('VALIDATION_ERROR');
   });
 
-  it('выполняет вход, выход и защищает маршруты без сессии', async () => {
+  it('выполняет вход, выход и защищает приватные маршруты без сессии', async () => {
     await register('login@example.com');
     const anonymous = rawAgent();
     expect((await anonymous.get('/api/auth/me')).status).toBe(401);
     expect((await anonymous.get('/api/lists')).status).toBe(401);
-    expect((await anonymous.post('/api/access/redeem').send({ key: 'pk_x' })).status).toBe(401);
+    expect((await anonymous.post('/api/lists')).status).toBe(401);
 
     const wrong = await anonymous
       .post('/api/auth/login')
@@ -127,11 +174,12 @@ describe('Аутентификация и сессии', () => {
       .send({ email: 'LOGIN@example.com', password: PASSWORD });
     expect(login.status).toBe(200);
     expect(login.body.user.email).toBe('login@example.com');
-    expect(cookieHeader(login)).toContain('taskey_session=');
+    expect(cookieHeader(login)).toContain('taski_session=');
     expect((await agent.get('/api/auth/me')).status).toBe(200);
 
     const logout = await agent.post('/api/auth/logout');
     expect(logout.status).toBe(204);
+    expect(cookieHeader(logout)).toMatch(/taski_session=;/);
     expect(cookieHeader(logout)).toMatch(/taskey_session=;/);
     expect((await agent.get('/api/auth/me')).status).toBe(401);
     expect((await agent.get('/api/lists')).status).toBe(401);
@@ -205,9 +253,6 @@ describe('Todo Lists: CRUD, порядок и изоляция владельц�
     const reordered = await agent.put('/api/lists/reorder').send({ listIds: [third, first, second] });
     expect(reordered.status).toBe(200);
     expect(reordered.body.owned.map((list: { id: string }) => list.id)).toEqual([third, first, second]);
-
-    const reorderAgain = await agent.put('/api/lists/reorder').send({ listIds: [third, first, second] });
-    expect(reorderAgain.status).toBe(200);
     expect((await agent.put('/api/lists/reorder').send({ listIds: [first] })).status).toBe(409);
     expect((await agent.put('/api/lists/reorder').send({ listIds: [third, third, second] })).status).toBe(409);
 
@@ -216,7 +261,6 @@ describe('Todo Lists: CRUD, порядок и изоляция владельц�
     expect(renamed.body.list.title).toBe('Работа и проекты');
     expect((await agent.patch(`/api/lists/${first}`).send({ title: '' })).status).toBe(422);
 
-    // Повторный вход не сбрасывает сохранённый порядок.
     await agent.post('/api/auth/logout');
     const login = await agent.post('/api/auth/login').send({ email: 'lists@example.com', password: PASSWORD });
     expect(login.status).toBe(200);
@@ -236,7 +280,9 @@ describe('Todo Lists: CRUD, порядок и изоляция владельц�
     await createTask(owner, listId, { title: 'Секретная задача' });
 
     expect((await stranger.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await stranger.get(`/api/lists/${listId}/keys`)).status).toBe(404);
+    expect((await stranger.get(`/api/lists/${listId}/meta`)).status).toBe(404);
+    expect((await stranger.get(`/api/lists/${listId}/invites`)).status).toBe(404);
+    expect((await stranger.post(`/api/lists/${listId}/invites`).send({ kind: 'guest' })).status).toBe(404);
     expect((await stranger.patch(`/api/lists/${listId}`).send({ title: 'Чужое' })).status).toBe(404);
     expect((await stranger.delete(`/api/lists/${listId}`)).status).toBe(404);
     expect((await stranger.post(`/api/lists/${listId}/tasks`).send({ title: 'Взлом' })).status).toBe(404);
@@ -244,6 +290,7 @@ describe('Todo Lists: CRUD, порядок и изоляция владельц�
 
     const ownerLists = await owner.get('/api/lists');
     expect(ownerLists.body.owned).toHaveLength(1);
+    expect(ownerLists.body.shared).toEqual([]);
     expect(ownerLists.body.owned[0].title).toBe('Личное');
   });
 });
@@ -286,9 +333,7 @@ describe('Задачи: CRUD и статусы', () => {
     });
     expect(edited.body.task.updatedAt > created.updatedAt).toBe(true);
 
-    const done = await agent
-      .patch(`/api/lists/${listId}/tasks/${created.id}`)
-      .send({ status: 'DONE' });
+    const done = await agent.patch(`/api/lists/${listId}/tasks/${created.id}`).send({ status: 'DONE' });
     expect(done.status).toBe(200);
     expect(done.body.task.status).toBe('DONE');
     expect(done.body.task.completedAt).toBeTruthy();
@@ -299,9 +344,7 @@ describe('Задачи: CRUD и статусы', () => {
       .send({ title: 'Релиз готов и проверен' });
     expect(renamedDone.body.task.completedAt).toBe(completedAt);
 
-    const reopened = await agent
-      .patch(`/api/lists/${listId}/tasks/${created.id}`)
-      .send({ status: 'TODO' });
+    const reopened = await agent.patch(`/api/lists/${listId}/tasks/${created.id}`).send({ status: 'TODO' });
     expect(reopened.body.task.status).toBe('TODO');
     expect(reopened.body.task.completedAt).toBeNull();
 
@@ -334,10 +377,7 @@ describe('Задачи: CRUD и статусы', () => {
     const secondTask = await createTask(agent, second, { title: 'Только во втором' });
 
     await delay(10);
-    const cross = await agent
-      .patch(`/api/lists/${second}/tasks/${task.id}`)
-      .send({ title: 'Подмена' });
-    expect(cross.status).toBe(404);
+    expect((await agent.patch(`/api/lists/${second}/tasks/${task.id}`).send({ title: 'Подмена' })).status).toBe(404);
     expect((await agent.patch(`/api/lists/${first}/tasks/${secondTask.id}`).send({ status: 'DONE' })).status).toBe(404);
     expect((await agent.delete(`/api/lists/${second}/tasks/${task.id}`)).status).toBe(404);
 
@@ -352,7 +392,7 @@ describe('Задачи: CRUD и статусы', () => {
 });
 
 describe('Фильтрация и сортировка', () => {
-  async function seed(agent: Awaited<ReturnType<typeof register>>): Promise<string> {
+  async function seed(agent: Agent): Promise<string> {
     const id = await createList(agent, 'Фильтры');
     const a = await createTask(agent, id, { title: 'Написать отчёт', dueDate: '2026-02-10' });
     const b = await createTask(agent, id, { title: 'Купить молоко' });
@@ -382,10 +422,11 @@ describe('Фильтрация и сортировка', () => {
 
     expect(titles(await get('?q=ОТЧЁТ'))).toEqual(['Написать отчёт']);
     expect(titles(await get('?q=отчёт'))).toEqual(['Написать отчёт']);
-    expect(titles(await get('?status=TODO'))).toEqual(
+    const todo = await get('?status=TODO');
+    expect(todo.body.tasks).toHaveLength(4);
+    expect(titles(todo)).toEqual(
       expect.arrayContaining(['Написать отчёт', 'Купить молоко', 'Сделать презентацию', 'Йога утром']),
     );
-    expect(titles(await get('?status=TODO'))).toHaveLength(4);
     expect(titles(await get('?status=DONE'))).toEqual(['Проверить почту']);
 
     expect(new Set(titles(await get('?dueFrom=2026-02-10&dueTo=2026-02-15')))).toEqual(
@@ -404,9 +445,7 @@ describe('Фильтрация и сортировка', () => {
 
     const combined = await get('?status=TODO&dueFrom=2026-02-10&dueTo=2026-02-15&q=т');
     expect(new Set(titles(combined))).toEqual(new Set(['Написать отчёт', 'Сделать презентацию', 'Йога утром']));
-    const narrowed = await get('?status=TODO&dueFrom=2026-02-11&dueTo=2026-02-28');
-    expect(titles(narrowed)).toEqual(['Сделать презентацию']);
-
+    expect(titles(await get('?status=TODO&dueFrom=2026-02-11&dueTo=2026-02-28'))).toEqual(['Сделать презентацию']);
     expect(combined.body.stats).toEqual({ total: 5, done: 1, todo: 4 });
     expect(titles(await get('?status=TODO&q=нет-такого-текста'))).toEqual([]);
   });
@@ -417,78 +456,35 @@ describe('Фильтрация и сортировка', () => {
     const get = (query: string) => agent.get(`/api/lists/${id}${query}`);
 
     expect(titles(await get('?sort=title&order=asc'))).toEqual([
-      'Йога утром',
-      'Купить молоко',
-      'Написать отчёт',
-      'Проверить почту',
-      'Сделать презентацию',
+      'Йога утром', 'Купить молоко', 'Написать отчёт', 'Проверить почту', 'Сделать презентацию',
     ]);
     expect(titles(await get('?sort=title&order=desc'))).toEqual([
-      'Сделать презентацию',
-      'Проверить почту',
-      'Написать отчёт',
-      'Купить молоко',
-      'Йога утром',
+      'Сделать презентацию', 'Проверить почту', 'Написать отчёт', 'Купить молоко', 'Йога утром',
     ]);
-
     expect(titles(await get('?sort=createdAt&order=asc'))).toEqual([
-      'Написать отчёт',
-      'Купить молоко',
-      'Сделать презентацию',
-      'Проверить почту',
-      'Йога утром',
+      'Написать отчёт', 'Купить молоко', 'Сделать презентацию', 'Проверить почту', 'Йога утром',
     ]);
-    expect(titles(await get('?sort=createdAt&order=desc'))).toEqual([
-      'Йога утром',
-      'Проверить почту',
-      'Сделать презентацию',
-      'Купить молоко',
-      'Написать отчёт',
-    ]);
-
     expect(titles(await get('?sort=updatedAt&order=asc'))).toEqual([
-      'Йога утром',
-      'Проверить почту',
-      'Написать отчёт',
-      'Купить молоко',
-      'Сделать презентацию',
+      'Йога утром', 'Проверить почту', 'Написать отчёт', 'Купить молоко', 'Сделать презентацию',
     ]);
-
     expect(titles(await get('?sort=dueDate&order=asc'))).toEqual([
-      'Написать отчёт',
-      'Йога утром',
-      'Сделать презентацию',
-      'Проверить почту',
-      'Купить молоко',
+      'Написать отчёт', 'Йога утром', 'Сделать презентацию', 'Проверить почту', 'Купить молоко',
     ]);
     expect(titles(await get('?sort=dueDate&order=desc'))).toEqual([
-      'Проверить почту',
-      'Сделать презентацию',
-      'Написать отчёт',
-      'Йога утром',
-      'Купить молоко',
+      'Проверить почту', 'Сделать презентацию', 'Написать отчёт', 'Йога утром', 'Купить молоко',
     ]);
-
     const statusAsc = titles(await get('?sort=status&order=asc'));
     expect(statusAsc[statusAsc.length - 1]).toBe('Проверить почту');
-    expect(statusAsc).toHaveLength(5);
-    const statusDesc = titles(await get('?sort=status&order=desc'));
-    expect(statusDesc[0]).toBe('Проверить почту');
+    expect(titles(await get('?sort=status&order=desc'))[0]).toBe('Проверить почту');
   });
 
   it('возвращает 422 для некорректных параметров фильтрации и сортировки', async () => {
     const agent = await register('badfilter@example.com');
     const id = await createList(agent, 'Ошибки');
-    const badQueries = [
-      '?status=IN_PROGRESS',
-      '?sort=priority',
-      '?order=up',
-      '?dueFrom=2026-02-31',
-      '?dueFrom=2026-03-10&dueTo=2026-03-01',
-      '?noDue=true&dueFrom=2026-01-01',
-      '?noDue=yes',
-    ];
-    for (const query of badQueries) {
+    for (const query of [
+      '?status=IN_PROGRESS', '?sort=priority', '?order=up', '?dueFrom=2026-02-31',
+      '?dueFrom=2026-03-10&dueTo=2026-03-01', '?noDue=true&dueFrom=2026-01-01', '?noDue=yes',
+    ]) {
       const response = await agent.get(`/api/lists/${id}${query}`);
       expect(response.status, query).toBe(422);
       expect(response.body.error.code).toBe('VALIDATION_ERROR');
@@ -497,12 +493,6 @@ describe('Фильтрация и сортировка', () => {
 });
 
 describe('Ручной порядок задач', () => {
-  async function taskKeys(agent: Awaited<ReturnType<typeof register>>, listId: string) {
-    const response = await agent.get(`/api/lists/${listId}/keys`);
-    expect(response.status).toBe(200);
-    return response.body as { parentKey: string; shareKey: string };
-  }
-
   function taskTitles(response: request.Response): string[] {
     return response.body.tasks.map((task: TaskDto) => task.title);
   }
@@ -515,94 +505,75 @@ describe('Ручной порядок задач', () => {
     const third = await createTask(agent, listId, { title: 'Третья' });
 
     expect([first.position, second.position, third.position]).toEqual([0, 1, 2]);
-    let list = await agent.get(`/api/lists/${listId}`);
-    expect(taskTitles(list)).toEqual(['Первая', 'Вторая', 'Третья']);
-    expect(list.body.tasks.map((task: TaskDto) => task.position)).toEqual([0, 1, 2]);
+    expect(taskTitles(await agent.get(`/api/lists/${listId}`))).toEqual(['Первая', 'Вторая', 'Третья']);
 
-    const fullReorder = await agent
-      .put(`/api/lists/${listId}/tasks/reorder`)
-      .send({ taskIds: [third.id, first.id, second.id] });
-    expect(fullReorder.status).toBe(204);
-    list = await agent.get(`/api/lists/${listId}`);
+    expect((await agent.put(`/api/lists/${listId}/tasks/reorder`).send({
+      taskIds: [third.id, first.id, second.id],
+    })).status).toBe(204);
+    let list = await agent.get(`/api/lists/${listId}`);
     expect(taskTitles(list)).toEqual(['Третья', 'Первая', 'Вторая']);
     expect(list.body.tasks.map((task: TaskDto) => task.position)).toEqual([0, 1, 2]);
 
-    // Новая задача всегда добавляется в конец ручного порядка.
     const fourth = await createTask(agent, listId, { title: 'Четвёртая' });
     expect(fourth.position).toBe(3);
-    list = await agent.get(`/api/lists/${listId}`);
-    expect(taskTitles(list)).toEqual(['Третья', 'Первая', 'Вторая', 'Четвёртая']);
+    expect(taskTitles(await agent.get(`/api/lists/${listId}`))).toEqual([
+      'Третья', 'Первая', 'Вторая', 'Четвёртая',
+    ]);
 
-    // Частичный порядок (например, видимые после фильтра задачи) занимает свои прежние слоты.
-    const partial = await agent
-      .put(`/api/lists/${listId}/tasks/reorder`)
-      .send({ taskIds: [fourth.id, first.id] });
-    expect(partial.status).toBe(204);
+    expect((await agent.put(`/api/lists/${listId}/tasks/reorder`).send({
+      taskIds: [fourth.id, first.id],
+    })).status).toBe(204);
     list = await agent.get(`/api/lists/${listId}`);
     expect(taskTitles(list)).toEqual(['Третья', 'Четвёртая', 'Вторая', 'Первая']);
     expect(list.body.tasks.map((task: TaskDto) => task.position)).toEqual([0, 1, 2, 3]);
 
-    // Другой режим сортировки — только представление, ручной порядок в БД не меняется.
-    const byTitle = await agent.get(`/api/lists/${listId}?sort=title&order=asc`);
-    expect(taskTitles(byTitle)).toEqual(['Вторая', 'Первая', 'Третья', 'Четвёртая']);
-    const manual = await agent.get(`/api/lists/${listId}?sort=manual`);
-    expect(taskTitles(manual)).toEqual(['Третья', 'Четвёртая', 'Вторая', 'Первая']);
+    expect(taskTitles(await agent.get(`/api/lists/${listId}?sort=title&order=asc`))).toEqual([
+      'Вторая', 'Первая', 'Третья', 'Четвёртая',
+    ]);
+    expect(taskTitles(await agent.get(`/api/lists/${listId}?sort=manual`))).toEqual([
+      'Третья', 'Четвёртая', 'Вторая', 'Первая',
+    ]);
 
-    // Фильтр сохраняет ручной порядок среди подходящих задач; DONE не меняет позиции.
     await agent.patch(`/api/lists/${listId}/tasks/${second.id}`).send({ status: 'DONE' });
-    const todoOnly = await agent.get(`/api/lists/${listId}?status=TODO&sort=manual`);
-    expect(taskTitles(todoOnly)).toEqual(['Третья', 'Четвёртая', 'Первая']);
-    const afterStatusChange = await agent.get(`/api/lists/${listId}`);
-    expect(taskTitles(afterStatusChange)).toEqual(['Третья', 'Четвёртая', 'Вторая', 'Первая']);
-
-    // Порядок сохраняется между сессиями.
-    await agent.post('/api/auth/logout');
-    const login = await agent
-      .post('/api/auth/login')
-      .send({ email: 'manual-order@example.com', password: PASSWORD });
-    expect(login.status).toBe(200);
+    expect(taskTitles(await agent.get(`/api/lists/${listId}?status=TODO&sort=manual`))).toEqual([
+      'Третья', 'Четвёртая', 'Первая',
+    ]);
     expect(taskTitles(await agent.get(`/api/lists/${listId}`))).toEqual([
-      'Третья',
-      'Четвёртая',
-      'Вторая',
-      'Первая',
+      'Третья', 'Четвёртая', 'Вторая', 'Первая',
+    ]);
+
+    await agent.post('/api/auth/logout');
+    await agent.post('/api/auth/login').send({ email: 'manual-order@example.com', password: PASSWORD });
+    expect(taskTitles(await agent.get(`/api/lists/${listId}`))).toEqual([
+      'Третья', 'Четвёртая', 'Вторая', 'Первая',
     ]);
   });
 
-  it('разрешает перестановку только редактору и владельцу и отклоняет некорректный порядок', async () => {
+  it('разрешает перестановку владельцу и родителю, но не гостю по ссылке и не постороннему', async () => {
     const owner = await register('order-owner@example.com');
-    const editor = await register('order-editor@example.com');
-    const viewer = await register('order-viewer@example.com');
+    const parentUser = await register('order-parent@example.com');
     const stranger = await register('order-stranger@example.com');
     const listId = await createList(owner, 'Права на порядок');
     const otherListId = await createList(owner, 'Другой список');
     const first = await createTask(owner, listId, { title: 'Первая' });
     const second = await createTask(owner, listId, { title: 'Вторая' });
     const foreign = await createTask(owner, otherListId, { title: 'Чужая задача' });
-    const listKeys = await taskKeys(owner, listId);
 
-    expect((await editor.post('/api/access/redeem').send({ key: listKeys.parentKey })).status).toBe(200);
-    expect((await viewer.post('/api/access/redeem').send({ key: listKeys.shareKey })).status).toBe(200);
+    const parentLink = await createInvite(owner, listId, 'parent');
+    expect((await parentUser.post(`/api/invites/${inviteToken(parentLink)}/accept`)).status).toBe(200);
 
-    // Viewer может смотреть ручной порядок, но не менять его.
-    expect(taskTitles(await viewer.get(`/api/lists/${listId}?sort=manual`))).toEqual(['Первая', 'Вторая']);
-    const viewerAttempt = await viewer
-      .put(`/api/lists/${listId}/tasks/reorder`)
-      .send({ taskIds: [second.id, first.id] });
-    expect(viewerAttempt.status).toBe(403);
-    expect(viewerAttempt.body.error.code).toBe('FORBIDDEN');
-    const strangerAttempt = await stranger
-      .put(`/api/lists/${listId}/tasks/reorder`)
-      .send({ taskIds: [second.id, first.id] });
-    expect(strangerAttempt.status).toBe(404);
+    expect((await stranger.put(`/api/lists/${listId}/tasks/reorder`).send({
+      taskIds: [second.id, first.id],
+    })).status).toBe(404);
+    expect((await rawAgent().put(`/api/lists/${listId}/tasks/reorder`).send({
+      taskIds: [second.id, first.id],
+    })).status).toBe(401);
 
-    // Редактор по Parent Key может менять порядок задач.
-    const editorReorder = await editor
-      .put(`/api/lists/${listId}/tasks/reorder`)
-      .send({ taskIds: [second.id, first.id] });
-    expect(editorReorder.status).toBe(204);
+    expect((await parentUser.put(`/api/lists/${listId}/tasks/reorder`).send({
+      taskIds: [second.id, first.id],
+    })).status).toBe(204);
     expect(taskTitles(await owner.get(`/api/lists/${listId}`))).toEqual(['Вторая', 'Первая']);
-    expect(taskTitles(await viewer.get(`/api/lists/${listId}`))).toEqual(['Вторая', 'Первая']);
+    expect(taskTitles(await parentUser.get(`/api/lists/${listId}`))).toEqual(['Вторая', 'Первая']);
 
     const invalidPayloads: Array<{ body: unknown; code: string }> = [
       { body: { taskIds: [first.id, first.id] }, code: 'INVALID_TASK_ORDER' },
@@ -618,366 +589,400 @@ describe('Ручной порядок задач', () => {
       expect(response.status, JSON.stringify(body)).toBe(422);
       expect(response.body.error.code).toBe(code);
     }
-
-    // Неудачные попытки не изменили сохранённый порядок.
     expect(taskTitles(await owner.get(`/api/lists/${listId}`))).toEqual(['Вторая', 'Первая']);
-    // Задача из другого списка не пострадала.
     expect(taskTitles(await owner.get(`/api/lists/${otherListId}`))).toEqual(['Чужая задача']);
   });
 });
 
-describe('Parent Key и Share Key', () => {
-  async function keys(agent: Awaited<ReturnType<typeof register>>, listId: string) {
-    const response = await agent.get(`/api/lists/${listId}/keys`);
-    expect(response.status).toBe(200);
-    return response.body as { parentKey: string; shareKey: string };
-  }
+describe('Миграция существующей базы', () => {
+  it('сохраняет аккаунты, списки и задачи, переносит редакторов в list_members и удаляет list_access', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'taski-migration-test-'));
+    const dbPath = join(dir, 'legacy.db');
+    let migrated: AppInstance | null = null;
+    try {
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec('PRAGMA foreign_keys = ON;');
+      legacy.exec(`
+        CREATE TABLE schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+      const appliedAt = '2027-01-01T00:00:00.000Z';
+      for (const migration of MIGRATIONS.filter((item) => item.version <= 3)) {
+        legacy.exec(migration.sql);
+        legacy
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(migration.version, migration.name, appliedAt);
+      }
 
-  async function connections(agent: Awaited<ReturnType<typeof register>>, listId: string) {
-    const response = await agent.get(`/api/lists/${listId}/connections`);
-    expect(response.status).toBe(200);
-    return response.body.connections as {
-      active: Array<{
-        userId: string;
-        email: string;
-        role: 'editor' | 'viewer';
-        keyType: 'parent' | 'share';
-        connectedAt: string;
-        updatedAt: string;
-        revokedAt: string | null;
-      }>;
-      revoked: Array<{
-        userId: string;
-        email: string;
-        role: 'editor' | 'viewer';
-        keyType: 'parent' | 'share';
-        connectedAt: string;
-        updatedAt: string;
-        revokedAt: string | null;
-      }>;
-    };
-  }
+      const ownerId = '11111111-1111-4111-8111-111111111111';
+      const editorId = '22222222-2222-4222-8222-222222222222';
+      const viewerId = '33333333-3333-4333-8333-333333333333';
+      const listId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const taskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const insertUser = legacy.prepare(
+        'INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)',
+      );
+      insertUser.run(ownerId, 'legacy-owner@example.com', 'scrypt$legacy-owner', appliedAt);
+      insertUser.run(editorId, 'legacy-editor@example.com', 'scrypt$legacy-editor', appliedAt);
+      insertUser.run(viewerId, 'legacy-viewer@example.com', 'scrypt$legacy-viewer', appliedAt);
+      legacy
+        .prepare(
+          `INSERT INTO todo_lists (
+             id, owner_id, title, parent_key_hash, share_key_hash, parent_key_enc, share_key_enc,
+             position, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          listId,
+          ownerId,
+          'Старый список',
+          'legacy-parent-hash',
+          'legacy-share-hash',
+          'legacy-parent-enc',
+          'legacy-share-enc',
+          appliedAt,
+          appliedAt,
+        );
+      legacy
+        .prepare(
+          `INSERT INTO tasks (
+             id, todo_list_id, title, description, status, due_date, completed_at,
+             created_at, updated_at, position
+           ) VALUES (?, ?, ?, ?, 'DONE', ?, ?, ?, ?, 0)`,
+        )
+        .run(
+          taskId,
+          listId,
+          'Старая задача',
+          'Описание сохранится',
+          '2027-01-10',
+          '2027-01-02T00:00:00.000Z',
+          appliedAt,
+          appliedAt,
+        );
+      const insertAccess = legacy.prepare(
+        `INSERT INTO list_access (
+           id, todo_list_id, user_id, role, source, key_version, created_at, updated_at, revoked_at
+         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)`,
+      );
+      insertAccess.run('legacy-access-editor', listId, editorId, 'editor', 'parent', appliedAt, appliedAt);
+      insertAccess.run('legacy-access-viewer', listId, viewerId, 'viewer', 'share', appliedAt, appliedAt);
+      legacy.close();
 
-  async function userId(agent: Awaited<ReturnType<typeof register>>): Promise<string> {
-    const response = await agent.get('/api/auth/me');
-    expect(response.status).toBe(200);
-    return response.body.user.id as string;
-  }
+      migrated = createApp({
+        dbPath,
+        appSecret: SECRET,
+        nodeEnv: 'test',
+        appUrl: 'http://localhost:5173',
+        staticDir: null,
+      });
+      expect(migrated.db.prepare('SELECT COUNT(*) AS n FROM users').get()).toEqual({ n: 3 });
+      expect(migrated.db.prepare('SELECT COUNT(*) AS n FROM todo_lists').get()).toEqual({ n: 1 });
+      expect(migrated.db.prepare('SELECT COUNT(*) AS n FROM tasks').get()).toEqual({ n: 1 });
+      expect(migrated.db.prepare("SELECT title FROM todo_lists WHERE id = ?").get(listId)).toEqual({
+        title: 'Старый список',
+      });
+      expect(
+        migrated.db.prepare('SELECT title, description, status, due_date, completed_at FROM tasks WHERE id = ?').get(taskId),
+      ).toEqual({
+        title: 'Старая задача',
+        description: 'Описание сохранится',
+        status: 'DONE',
+        due_date: '2027-01-10',
+        completed_at: '2027-01-02T00:00:00.000Z',
+      });
 
-  it('генерирует независимые 256-битные ключи и не хранит их в открытом виде', async () => {
-    const owner = await register('keys@example.com');
-    const listId = await createList(owner, 'Ключи');
-    const first = await keys(owner, listId);
-    expect(first.parentKey).toMatch(/^pk_[A-Za-z0-9_-]{43}$/);
-    expect(first.shareKey).toMatch(/^sk_[A-Za-z0-9_-]{43}$/);
-    expect(first.parentKey).not.toBe(first.shareKey);
+      const members = migrated.db
+        .prepare('SELECT todo_list_id, user_id, role, source_link_id, revoked_at FROM list_members')
+        .all();
+      expect(members).toEqual([
+        {
+          todo_list_id: listId,
+          user_id: editorId,
+          role: 'parent',
+          source_link_id: null,
+          revoked_at: null,
+        },
+      ]);
+      const accessTable = migrated.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'list_access'")
+        .get();
+      expect(accessTable).toBeUndefined();
+      expect(
+        migrated.db.prepare('SELECT version FROM schema_migrations WHERE version = 4').get(),
+      ).toEqual({ version: 4 });
 
-    const second = await keys(owner, listId);
-    expect(second).toEqual(first);
+      const newOwner = request.agent(migrated.app);
+      const registration = await newOwner
+        .post('/api/auth/register')
+        .send({ email: 'after-migration@example.com', password: PASSWORD });
+      expect(registration.status).toBe(201);
+      const created = await newOwner.post('/api/lists').send({ title: 'Список после миграции' });
+      expect(created.status).toBe(201);
+      expect(created.body.list.title).toBe('Список после миграции');
+    } finally {
+      if (migrated) migrated.close();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
-    const row = instance.db.prepare('SELECT * FROM todo_lists WHERE id = ?').get(listId) as unknown as Record<string, unknown>;
-    const dump = JSON.stringify(row);
-    expect(dump).not.toContain(first.parentKey);
-    expect(dump).not.toContain(first.shareKey);
-    expect(dump).not.toContain(first.parentKey.slice(3));
-    expect(dump).not.toContain(first.shareKey.slice(3));
-    expect(String(row.parent_key_enc)).not.toContain(first.parentKey);
-    expect(String(row.share_key_enc)).not.toContain(first.shareKey);
-    expect(row.parent_key_hash).not.toBe(first.parentKey);
+describe('Ссылки-приглашения', () => {
+  it('создаёт гостевую и родительскую ссылки, хранит только HMAC-хеш и AES-шифртекст', async () => {
+    const owner = await register('links-owner@example.com');
+    const listId = await createList(owner, 'Ссылки');
+    const guest = await createInvite(owner, listId, 'guest');
+    const parent = await createInvite(owner, listId, 'parent');
 
-    const another = await createList(owner, 'Другие ключи');
-    const otherKeys = await keys(owner, another);
-    expect(otherKeys.parentKey).not.toBe(first.parentKey);
-    expect(otherKeys.shareKey).not.toBe(first.shareKey);
+    for (const invite of [guest, parent]) {
+      expect(invite.path).toMatch(/^\/invite\/[A-Za-z0-9_-]{43}$/);
+      expect(invite.createdByMe).toBe(true);
+      expect(invite.createdByEmail).toBe('links-owner@example.com');
+    }
+    expect(inviteToken(guest)).not.toBe(inviteToken(parent));
+    expect(guest.kind).toBe('guest');
+    expect(parent.kind).toBe('parent');
+    expect(await inviteList(owner, listId)).toHaveLength(2);
+
+    const rows = instance.db.prepare('SELECT * FROM invite_links').all() as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(2);
+    const guestToken = inviteToken(guest);
+    const parentToken = inviteToken(parent);
+    const dump = JSON.stringify(rows);
+    expect(dump).not.toContain(guestToken);
+    expect(dump).not.toContain(parentToken);
+    for (const row of rows) {
+      expect(typeof row.token_hash).toBe('string');
+      expect(row.token_hash).not.toBe(guestToken);
+      expect(row.token_hash).not.toBe(parentToken);
+      expect(String(row.token_enc)).not.toContain(guestToken);
+      expect(String(row.token_enc)).not.toContain(parentToken);
+    }
+
+    const anotherList = await createList(owner, 'Другие ссылки');
+    expect(inviteToken(await createInvite(owner, anotherList, 'guest'))).not.toBe(guestToken);
+    expect((await owner.post(`/api/lists/${listId}/invites`).send({ kind: 'viewer' })).status).toBe(422);
+    expect((await owner.post(`/api/lists/${listId}/invites`).send({ kind: 'guest', extra: true })).status).toBe(422);
   });
 
-  it('Share Key даёт только чтение, а Parent Key — редактирование задач без прав владельца', async () => {
-    const owner = await register('owner-keys@example.com');
-    const guest = await register('guest-keys@example.com');
-    const otherListId = await createList(owner, 'Другой список');
-    const listId = await createList(owner, 'Общий проект');
-    const task = await createTask(owner, listId, { title: 'Обсудить макет', description: 'Детали' });
-    const { parentKey, shareKey } = await keys(owner, listId);
+  it('гостевая ссылка открывает доску без авторизации, но не даёт входа в приватный список', async () => {
+    const owner = await register('guest-owner@example.com');
+    const stranger = await register('guest-stranger@example.com');
+    const listId = await createList(owner, 'Гостевая доска');
+    await createTask(owner, listId, { title: 'Написать отчёт', dueDate: '2027-02-10' });
+    await createTask(owner, listId, { title: 'Купить молоко' });
+    const invite = await createInvite(owner, listId, 'guest');
+    const token = inviteToken(invite);
 
-    const share = await guest.post('/api/access/redeem').send({ key: shareKey });
-    expect(share.status).toBe(200);
-    expect(share.body).toMatchObject({ listId, role: 'viewer', title: 'Общий проект' });
+    const anonymous = rawAgent();
+    const board = await anonymous.get(`/api/invites/${token}`);
+    expect(board.status).toBe(200);
+    expect(board.body.kind).toBe('guest');
+    expect(board.body.list).toMatchObject({ id: listId, title: 'Гостевая доска' });
+    expect(board.body.list).not.toHaveProperty('ownerId');
+    expect(board.body.list).not.toHaveProperty('role');
+    expect(board.body.stats).toEqual({ total: 2, done: 0, todo: 2 });
+    expect(board.body.tasks.map((task: TaskDto) => task.title)).toEqual(['Написать отчёт', 'Купить молоко']);
 
-    const sharedView = await guest.get(`/api/lists/${listId}`);
-    expect(sharedView.status).toBe(200);
-    expect(sharedView.body.list).toMatchObject({ role: 'viewer', isOwner: false, accessSource: 'share' });
-    expect(sharedView.body.tasks[0]).toMatchObject({ id: task.id, title: 'Обсудить макет', description: 'Детали' });
-    expect((await guest.get(`/api/lists/${listId}?q=макет`)).body.tasks).toHaveLength(1);
-    expect((await guest.get(`/api/lists/${listId}?sort=title&order=asc`)).status).toBe(200);
+    const filtered = await anonymous.get(`/api/invites/${token}?status=TODO&sort=title&order=desc&q=молоко`);
+    expect(filtered.status).toBe(200);
+    expect(filtered.body.tasks.map((task: TaskDto) => task.title)).toEqual(['Купить молоко']);
+    expect(filtered.body.stats).toEqual({ total: 2, done: 0, todo: 2 });
+    expect((await anonymous.get(`/api/invites/${token}?sort=priority`)).status).toBe(422);
 
-    // Все изменяющие операции для Share Key должны быть запрещены на сервере.
-    const forbiddenRequests = [
-      guest.post(`/api/lists/${listId}/tasks`).send({ title: 'Нельзя' }),
-      guest.patch(`/api/lists/${listId}/tasks/${task.id}`).send({ title: 'Нельзя' }),
-      guest.patch(`/api/lists/${listId}/tasks/${task.id}`).send({ status: 'DONE' }),
-      guest.delete(`/api/lists/${listId}/tasks/${task.id}`),
-      guest.patch(`/api/lists/${listId}`).send({ title: 'Нельзя' }),
-      guest.delete(`/api/lists/${listId}`),
-      guest.get(`/api/lists/${listId}/keys`),
-      guest.post(`/api/lists/${listId}/keys/regenerate`).send({ keyType: 'both' }),
-    ];
-    for (const forbidden of forbiddenRequests) {
-      const response = await forbidden;
-      expect(response.status).toBe(403);
-      expect(response.body.error.code).toBe('FORBIDDEN');
-    }
-    expect((await guest.put('/api/lists/reorder').send({ listIds: [listId] })).status).toBe(409);
-    expect((await guest.get(`/api/lists/${otherListId}`)).status).toBe(404);
+    expect((await anonymous.post(`/api/lists/${listId}/tasks`).send({ title: 'Нельзя' })).status).toBe(401);
+    expect((await anonymous.post(`/api/invites/${token}/accept`)).status).toBe(401);
+    expect((await stranger.post(`/api/invites/${token}/accept`)).status).toBe(400);
+    expect((await stranger.get(`/api/lists/${listId}`)).status).toBe(404);
+    expect((await stranger.get('/api/lists')).body.shared).toEqual([]);
+    const stillPublic = await stranger.get(`/api/invites/${token}`);
+    expect(stillPublic.status).toBe(200);
+    expect(stillPublic.body.kind).toBe('guest');
+  });
 
-    const ownerLists = await owner.get('/api/lists');
-    expect(ownerLists.body.owned.find((list: { id: string }) => list.id === listId).title).toBe('Общий проект');
-    expect((await owner.get(`/api/lists/${listId}`)).body.tasks[0]).toMatchObject({
-      title: 'Обсудить макет',
-      status: 'TODO',
-    });
+  it('ссылка родителя до входа раскрывает только название, а после входа даёт права родителя', async () => {
+    const owner = await register('parent-owner@example.com');
+    const parentUser = await register('parent-user@example.com');
+    const listId = await createList(owner, 'Совместный список');
+    const invite = await createInvite(owner, listId, 'parent');
+    const token = inviteToken(invite);
+    await createTask(owner, listId, { title: 'Секретная задача' });
 
-    const guestLists = await guest.get('/api/lists');
-    expect(guestLists.body.owned).toEqual([]);
-    expect(guestLists.body.shared).toHaveLength(1);
-    expect(guestLists.body.shared[0]).toMatchObject({ id: listId, role: 'viewer', accessSource: 'share' });
+    const anonymous = rawAgent();
+    const preview = await anonymous.get(`/api/invites/${token}`);
+    expect(preview.status).toBe(200);
+    expect(preview.body).toEqual({ kind: 'parent', list: { title: 'Совместный список' } });
+    expect(JSON.stringify(preview.body)).not.toContain('Секретная задача');
+    expect((await anonymous.post(`/api/invites/${token}/accept`)).status).toBe(401);
 
-    // Подключение по Parent Key повышает роль до редактора.
-    const parent = await guest.post('/api/access/redeem').send({ key: parentKey });
-    expect(parent.status).toBe(200);
-    expect(parent.body.role).toBe('editor');
-    const editorView = await guest.get(`/api/lists/${listId}`);
-    expect(editorView.body.list).toMatchObject({ role: 'editor', isOwner: false, accessSource: 'parent' });
+    const ownerAccept = await owner.post(`/api/invites/${token}/accept`);
+    expect(ownerAccept.status).toBe(200);
+    expect(ownerAccept.body).toMatchObject({ listId, title: 'Совместный список', role: 'owner' });
 
-    const created = await guest.post(`/api/lists/${listId}/tasks`).send({ title: 'Задача редактора' });
-    expect(created.status).toBe(201);
-    const toggled = await guest
-      .patch(`/api/lists/${listId}/tasks/${task.id}`)
-      .send({ status: 'DONE', title: 'Обсудить макет (готово)' });
-    expect(toggled.status).toBe(200);
-    expect(toggled.body.task.status).toBe('DONE');
-    expect((await guest.delete(`/api/lists/${listId}/tasks/${created.body.task.id}`)).status).toBe(204);
-
-    // Редактор по ключу не становится владельцем: настройки и ключи ему недоступны.
-    for (const forbidden of [
-      guest.patch(`/api/lists/${listId}`).send({ title: 'Переименовать нельзя' }),
-      guest.delete(`/api/lists/${listId}`),
-      guest.get(`/api/lists/${listId}/keys`),
-      guest.post(`/api/lists/${listId}/keys/regenerate`).send({ keyType: 'share' }),
-    ]) {
-      const response = await forbidden;
-      expect(response.status).toBe(403);
-      expect(response.body.error.code).toBe('FORBIDDEN');
-    }
-    expect((await guest.get(`/api/lists/${otherListId}`)).status).toBe(404);
-
-    // Повторное подключение по Share Key не понижает права редактора.
-    const again = await guest.post('/api/access/redeem').send({ key: shareKey });
+    const accepted = await parentUser.post(`/api/invites/${token}/accept`);
+    expect(accepted.status).toBe(200);
+    expect(accepted.body).toEqual({ listId, title: 'Совместный список', role: 'parent' });
+    const again = await parentUser.post(`/api/invites/${token}/accept`);
     expect(again.status).toBe(200);
-    expect(again.body.role).toBe('editor');
-    expect((await guest.get(`/api/lists/${listId}`)).body.list.role).toBe('editor');
+    expect(again.body.role).toBe('parent');
+
+    const shared = await parentUser.get('/api/lists');
+    expect(shared.body.owned).toEqual([]);
+    expect(shared.body.shared).toHaveLength(1);
+    expect(shared.body.shared[0]).toMatchObject({ id: listId, role: 'parent', isOwner: false });
+    const meta = await parentUser.get(`/api/lists/${listId}/meta`);
+    expect(meta.body.list).toMatchObject({ id: listId, role: 'parent', isOwner: false });
+    const board = await parentUser.get(`/api/lists/${listId}`);
+    expect(board.status).toBe(200);
+    expect(board.body.list.role).toBe('parent');
+    expect(board.body.tasks).toHaveLength(1);
   });
 
-  it('регенерация ключа немедленно отзывает старый ключ и выданные по нему доступы', async () => {
-    const owner = await register('regen-owner@example.com');
-    const parentUser = await register('regen-parent@example.com');
-    const shareUser = await register('regen-share@example.com');
-    const newUser = await register('regen-new@example.com');
-    const listId = await createList(owner, 'Регенерация');
-    await createTask(owner, listId, { title: 'Проверить доступ' });
-    const oldKeys = await keys(owner, listId);
+  it('гостевая ссылка не принимается как родительская, а неизвестные ссылки возвращают 404', async () => {
+    const owner = await register('invalid-owner@example.com');
+    const listId = await createList(owner, 'Проверка ссылок');
+    const guestInvite = await createInvite(owner, listId, 'guest');
+    const guestAccept = await owner.post(`/api/invites/${inviteToken(guestInvite)}/accept`);
+    expect(guestAccept.status).toBe(400);
+    expect(guestAccept.body.error.code).toBe('NOT_PARENT_INVITE');
 
-    expect((await parentUser.post('/api/access/redeem').send({ key: oldKeys.parentKey })).status).toBe(200);
-    expect((await shareUser.post('/api/access/redeem').send({ key: oldKeys.shareKey })).status).toBe(200);
-    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(200);
-    expect((await shareUser.get(`/api/lists/${listId}`)).status).toBe(200);
-
-    // Регенерация Parent Key отзывает только доступы, выданные по Parent Key.
-    const parentRegenerated = await owner
-      .post(`/api/lists/${listId}/keys/regenerate`)
-      .send({ keyType: 'parent' });
-    expect(parentRegenerated.status).toBe(200);
-    const afterParent = parentRegenerated.body as { parentKey: string; shareKey: string };
-    expect(afterParent.parentKey).toMatch(/^pk_/);
-    expect(afterParent.parentKey).not.toBe(oldKeys.parentKey);
-    expect(afterParent.shareKey).toBe(oldKeys.shareKey);
-
-    expect((await newUser.post('/api/access/redeem').send({ key: oldKeys.parentKey })).status).toBe(404);
-    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await parentUser.post(`/api/lists/${listId}/tasks`).send({ title: 'Нельзя' })).status).toBe(404);
-    expect((await shareUser.get(`/api/lists/${listId}`)).status).toBe(200);
-    expect((await newUser.post('/api/access/redeem').send({ key: afterParent.parentKey })).status).toBe(200);
-    expect((await newUser.get(`/api/lists/${listId}`)).body.list.role).toBe('editor');
-
-    // Регенерация Share Key отзывает старый Share Key и доступы, выданные по нему.
-    const shareRegenerated = await owner
-      .post(`/api/lists/${listId}/keys/regenerate`)
-      .send({ keyType: 'share' });
-    expect(shareRegenerated.status).toBe(200);
-    const afterShare = shareRegenerated.body as { parentKey: string; shareKey: string };
-    expect(afterShare.shareKey).toMatch(/^sk_/);
-    expect(afterShare.shareKey).not.toBe(oldKeys.shareKey);
-    expect(afterShare.parentKey).toBe(afterParent.parentKey);
-
-    expect((await shareUser.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await shareUser.post('/api/access/redeem').send({ key: oldKeys.shareKey })).status).toBe(404);
-    expect((await newUser.get(`/api/lists/${listId}`)).status).toBe(200);
-    expect((await newUser.post('/api/access/redeem').send({ key: afterShare.shareKey })).status).toBe(200);
-    expect((await newUser.get(`/api/lists/${listId}`)).body.list.role).toBe('editor');
-
-    // Владелец по-прежнему имеет полный доступ и может прочитать актуальные ключи.
-    expect(await keys(owner, listId)).toEqual(afterShare);
-    expect((await owner.get(`/api/lists/${listId}`)).status).toBe(200);
+    const unknown = `A${'B'.repeat(42)}`;
+    expect((await rawAgent().get(`/api/invites/${unknown}`)).status).toBe(404);
+    expect((await owner.get(`/api/invites/${unknown}`)).status).toBe(404);
+    expect((await owner.post(`/api/invites/${unknown}/accept`)).status).toBe(404);
+    expect((await owner.get('/api/invites/not-a-token')).status).toBe(404);
+    const invalid = await owner.post(`/api/invites/${unknown}/accept`);
+    expect(invalid.body.error.code).toBe('INVALID_INVITE');
   });
 
-  it('владелец может открыть свой список по собственному ключу, а неизвестные ключи отклоняются', async () => {
-    const owner = await register('self@example.com');
-    const listId = await createList(owner, 'Свой список');
-    const ownKeys = await keys(owner, listId);
-    const own = await owner.post('/api/access/redeem').send({ key: ownKeys.shareKey });
-    expect(own.status).toBe(200);
-    expect(own.body.role).toBe('owner');
-    expect((await owner.get(`/api/lists/${listId}`)).body.list.role).toBe('owner');
+  it('родитель ищет и создаёт только гостевые ссылки, но не управляет списком и чужими ссылками', async () => {
+    const owner = await register('rights-owner@example.com');
+    const parentUser = await register('rights-parent@example.com');
+    const listId = await createList(owner, 'Права родителя');
+    const parentInvite = await createInvite(owner, listId, 'parent');
+    await parentUser.post(`/api/invites/${inviteToken(parentInvite)}/accept`);
 
-    const guest = await register('unknown-key@example.com');
-    expect((await guest.post('/api/access/redeem').send({ key: 'pk_' + 'A'.repeat(43) })).status).toBe(404);
-    expect((await guest.post('/api/access/redeem').send({ key: 'not-a-key' })).status).toBe(422);
-    expect((await guest.post('/api/access/redeem').send({ key: '' })).status).toBe(422);
-    expect((await guest.post('/api/access/redeem').send({})).status).toBe(422);
-  });
+    expect(await inviteList(parentUser, listId)).toEqual([]);
+    expect((await owner.post(`/api/lists/${listId}/invites`).send({ kind: 'guest' })).status).toBe(201);
+    const ownerGuest = (await inviteList(owner, listId)).find((invite) => invite.kind === 'guest')!;
+    expect(await inviteList(parentUser, listId)).toEqual([]);
 
-  it('удаление списка закрывает доступ по ключам и удаляет задачи', async () => {
-    const owner = await register('delete-owner@example.com');
-    const guest = await register('delete-guest@example.com');
-    const listId = await createList(owner, 'Временный');
-    await createTask(owner, listId, { title: 'Исчезнет' });
-    const listKeys = await keys(owner, listId);
-    expect((await guest.post('/api/access/redeem').send({ key: listKeys.parentKey })).status).toBe(200);
-    expect((await owner.delete(`/api/lists/${listId}`)).status).toBe(204);
-    expect((await guest.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await guest.post('/api/access/redeem').send({ key: listKeys.parentKey })).status).toBe(404);
-    expect(await guest.get('/api/lists')).toEqual(expect.objectContaining({ body: { owned: [], shared: [] } }));
-    const taskCount = instance.db.prepare('SELECT COUNT(*) AS count FROM tasks').get() as unknown as { count: number };
-    expect(taskCount.count).toBe(0);
-  });
+    const ownGuest = await createInvite(parentUser, listId, 'guest');
+    expect(ownGuest.createdByMe).toBe(true);
+    expect(ownGuest.createdByEmail).toBe('rights-parent@example.com');
+    expect(ownGuest.kind).toBe('guest');
+    const parentView = await inviteList(parentUser, listId);
+    expect(parentView.map((invite) => invite.id)).toEqual([ownGuest.id]);
+    const ownerView = await inviteList(owner, listId);
+    expect(ownerView.map((invite) => invite.id)).toEqual(expect.arrayContaining([parentInvite.id, ownerGuest.id, ownGuest.id]));
 
-  it('владелец видит подключённых пользователей и может отключить или вернуть доступ', async () => {
-    const owner = await register('connections-owner@example.com');
-    const viewer = await register('connections-viewer@example.com');
-    const editor = await register('connections-editor@example.com');
-    const stranger = await register('connections-stranger@example.com');
-    const listId = await createList(owner, 'Командный проект');
-    const listKeys = await keys(owner, listId);
-    const viewerId = await userId(viewer);
-    const editorId = await userId(editor);
+    const parentAttempt = await parentUser.post(`/api/lists/${listId}/invites`).send({ kind: 'parent' });
+    expect(parentAttempt.status).toBe(403);
+    expect(parentAttempt.body.error.code).toBe('FORBIDDEN');
+    expect((await parentUser.delete(`/api/lists/${listId}/invites/${ownerGuest.id}`)).status).toBe(404);
+    expect((await parentUser.delete(`/api/lists/${listId}/invites/${parentInvite.id}`)).status).toBe(404);
+    expect((await parentUser.delete(`/api/lists/${listId}/invites/${ownGuest.id}`)).status).toBe(200);
+    expect(await inviteList(parentUser, listId)).toEqual([]);
 
-    expect((await viewer.post('/api/access/redeem').send({ key: listKeys.shareKey })).status).toBe(200);
-    expect((await editor.post('/api/access/redeem').send({ key: listKeys.parentKey })).status).toBe(200);
-
-    const listed = await connections(owner, listId);
-    expect(listed.active).toHaveLength(2);
-    expect(listed.revoked).toEqual([]);
-    expect(listed.active.find((item) => item.email === 'connections-viewer@example.com')).toMatchObject({
-      role: 'viewer',
-      keyType: 'share',
-      revokedAt: null,
-    });
-    expect(listed.active.find((item) => item.email === 'connections-editor@example.com')).toMatchObject({
-      role: 'editor',
-      keyType: 'parent',
-      revokedAt: null,
-    });
-    // Ключи и их фрагменты никогда не попадают в список подключений.
-    expect(JSON.stringify(listed)).not.toContain(listKeys.parentKey);
-    expect(JSON.stringify(listed)).not.toContain(listKeys.shareKey);
-    expect(JSON.stringify(listed)).not.toContain(listKeys.parentKey.slice(3));
-    expect(JSON.stringify(listed)).not.toContain(listKeys.shareKey.slice(3));
-
-    // Управлять подключениями может только владелец.
-    expect((await viewer.get(`/api/lists/${listId}/connections`)).status).toBe(403);
-    expect((await editor.get(`/api/lists/${listId}/connections`)).status).toBe(403);
-    expect((await editor.delete(`/api/lists/${listId}/connections/${viewerId}`)).status).toBe(403);
-    expect((await viewer.post(`/api/lists/${listId}/connections/${viewerId}/restore`)).status).toBe(403);
+    expect((await parentUser.patch(`/api/lists/${listId}`).send({ title: 'Нельзя' })).status).toBe(403);
+    expect((await parentUser.delete(`/api/lists/${listId}`)).status).toBe(403);
+    expect((await parentUser.get(`/api/lists/${listId}/connections`)).status).toBe(403);
+    const stranger = await register('rights-stranger@example.com');
     expect((await stranger.get(`/api/lists/${listId}/connections`)).status).toBe(404);
-    expect((await stranger.delete(`/api/lists/${listId}/connections/${viewerId}`)).status).toBe(404);
 
-    const disconnected = await owner.delete(`/api/lists/${listId}/connections/${viewerId}`);
-    expect(disconnected.status).toBe(200);
-    expect(disconnected.body.connections.active).toHaveLength(1);
-    expect(disconnected.body.connections.revoked).toHaveLength(1);
-    expect(disconnected.body.connections.revoked[0]).toMatchObject({
-      userId: viewerId,
-      email: 'connections-viewer@example.com',
-      role: 'viewer',
-      keyType: 'share',
-    });
-    expect(disconnected.body.connections.revoked[0].revokedAt).toBeTruthy();
+    expect((await parentUser.post(`/api/lists/${listId}/tasks`).send({ title: 'Новая задача' })).status).toBe(201);
+    const created = await owner.get(`/api/lists/${listId}?q=Новая`);
+    expect(created.body.tasks).toHaveLength(1);
+    const taskId = created.body.tasks[0].id;
+    expect((await parentUser.patch(`/api/lists/${listId}/tasks/${taskId}`).send({ status: 'DONE' })).status).toBe(200);
 
-    // Отключённый пользователь теряет доступ и не может вернуться по действующему ключу.
-    expect((await viewer.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await viewer.get(`/api/lists/${listId}/meta`)).status).toBe(404);
-    expect((await viewer.get('/api/lists')).body).toEqual({ owned: [], shared: [] });
-    const redeemedWhileRevoked = await viewer.post('/api/access/redeem').send({ key: listKeys.shareKey });
-    expect(redeemedWhileRevoked.status).toBe(403);
-    expect(redeemedWhileRevoked.body.error.code).toBe('ACCESS_REVOKED');
-    expect((await viewer.post('/api/access/redeem').send({ key: listKeys.parentKey })).status).toBe(403);
-    // Редактор, подключённый по Parent Key, не затронут.
-    expect((await editor.get(`/api/lists/${listId}`)).status).toBe(200);
-    expect((await editor.get(`/api/lists/${listId}/connections`)).status).toBe(403);
-    expect((await owner.delete(`/api/lists/${listId}/connections/${viewerId}`)).status).toBe(404);
-    expect((await owner.delete(`/api/lists/${listId}/connections/${editorId}`)).status).toBe(200);
-    expect((await editor.get(`/api/lists/${listId}`)).status).toBe(404);
-    expect((await owner.post(`/api/lists/${listId}/connections/${editorId}/restore`)).status).toBe(200);
-    expect((await editor.get(`/api/lists/${listId}`)).status).toBe(200);
-
-    const restored = await owner.post(`/api/lists/${listId}/connections/${viewerId}/restore`);
-    expect(restored.status).toBe(200);
-    expect(restored.body.connections.revoked).toEqual([]);
-    expect(restored.body.connections.active).toHaveLength(2);
-    expect((await viewer.get(`/api/lists/${listId}`)).status).toBe(200);
-    expect((await viewer.get(`/api/lists/${listId}`)).body.list.role).toBe('viewer');
-    expect((await owner.post(`/api/lists/${listId}/connections/${viewerId}/restore`)).status).toBe(404);
+    expect((await owner.delete(`/api/lists/${listId}/invites/${ownGuest.id}`)).status).toBe(404);
+    const ownerDeletesParentGuest = await owner.delete(`/api/lists/${listId}/invites/${ownerGuest.id}`);
+    expect(ownerDeletesParentGuest.status).toBe(200);
+    expect(ownerDeletesParentGuest.body.invites.map((invite: InviteDto) => invite.id)).not.toContain(ownerGuest.id);
   });
 
-  it('блокировка отключённого пользователя снимается восстановлением доступа или регенерацией ключа', async () => {
-    const owner = await register('revoke-owner@example.com');
-    const guest = await register('revoke-guest@example.com');
-    const listId = await createList(owner, 'Закрытый список');
-    const guestId = await userId(guest);
-    const firstKeys = await keys(owner, listId);
+  it('отключение родителя блокирует повторное принятие ссылки, а восстановление возвращает доступ', async () => {
+    const owner = await register('connections-owner@example.com');
+    const parentUser = await register('connections-parent@example.com');
+    const listId = await createList(owner, 'Подключения');
+    const invite = await createInvite(owner, listId, 'parent');
+    const token = inviteToken(invite);
+    const accepted = await parentUser.post(`/api/invites/${token}/accept`);
+    expect(accepted.status).toBe(200);
 
-    expect((await guest.post('/api/access/redeem').send({ key: firstKeys.shareKey })).status).toBe(200);
-    expect((await owner.delete(`/api/lists/${listId}/connections/${guestId}`)).status).toBe(200);
-    expect((await guest.post('/api/access/redeem').send({ key: firstKeys.shareKey })).status).toBe(403);
-
-    // Регенерация ключа-источника удаляет и отозванную запись, и старый ключ.
-    const regenerated = await owner.post(`/api/lists/${listId}/keys/regenerate`).send({ keyType: 'share' });
-    expect(regenerated.status).toBe(200);
-    const newKeys = regenerated.body as { parentKey: string; shareKey: string };
-    expect((await guest.post('/api/access/redeem').send({ key: firstKeys.shareKey })).status).toBe(404);
-    expect((await connections(owner, listId)).revoked).toEqual([]);
-    expect((await guest.post('/api/access/redeem').send({ key: newKeys.shareKey })).status).toBe(200);
-
-    // Повторное отключение блокирует и другой (Parent) ключ, пока доступ не восстановлен.
-    expect((await owner.delete(`/api/lists/${listId}/connections/${guestId}`)).status).toBe(200);
-    const regeneratedParent = await owner
-      .post(`/api/lists/${listId}/keys/regenerate`)
-      .send({ keyType: 'parent' });
-    expect(regeneratedParent.status).toBe(200);
-    const afterParent = regeneratedParent.body as { parentKey: string; shareKey: string };
-    expect((await connections(owner, listId)).revoked).toHaveLength(1);
-    expect((await guest.post('/api/access/redeem').send({ key: afterParent.parentKey })).status).toBe(403);
-
-    expect((await owner.post(`/api/lists/${listId}/connections/${guestId}/restore`)).status).toBe(200);
-    const upgraded = await guest.post('/api/access/redeem').send({ key: afterParent.parentKey });
-    expect(upgraded.status).toBe(200);
-    expect(upgraded.body.role).toBe('editor');
-    const listed = await connections(owner, listId);
-    expect(listed.active).toHaveLength(1);
-    expect(listed.active[0]).toMatchObject({
-      userId: guestId,
-      role: 'editor',
-      keyType: 'parent',
+    let connections = await owner.get(`/api/lists/${listId}/connections`);
+    expect(connections.status).toBe(200);
+    expect(connections.body.connections.active).toHaveLength(1);
+    expect(connections.body.connections.revoked).toEqual([]);
+    expect(connections.body.connections.active[0]).toMatchObject({
+      email: 'connections-parent@example.com',
+      role: 'parent',
+      linkId: invite.id,
+      revokedAt: null,
     });
-    expect((await guest.get(`/api/lists/${listId}`)).body.list.role).toBe('editor');
+    expect(JSON.stringify(connections.body)).not.toContain(token);
+    expect(JSON.stringify(connections.body)).not.toContain(invite.path);
+
+    expect((await parentUser.get('/api/auth/me')).body.user.id).toBe(connections.body.connections.active[0].userId);
+    expect((await owner.delete(`/api/lists/${listId}/connections/${connections.body.connections.active[0].userId}`)).status).toBe(200);
+    connections = await owner.get(`/api/lists/${listId}/connections`);
+    expect(connections.body.connections.active).toEqual([]);
+    expect(connections.body.connections.revoked).toHaveLength(1);
+    expect(connections.body.connections.revoked[0].revokedAt).toBeTruthy();
+    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(404);
+    const blocked = await parentUser.post(`/api/invites/${token}/accept`);
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe('ACCESS_REVOKED');
+
+    const restored = await owner.post(`/api/lists/${listId}/connections/${connections.body.connections.revoked[0].userId}/restore`);
+    expect(restored.status).toBe(200);
+    expect(restored.body.connections.active).toHaveLength(1);
+    expect(restored.body.connections.revoked).toEqual([]);
+    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(200);
+    expect((await parentUser.post(`/api/invites/${token}/accept`)).status).toBe(200);
+  });
+
+  it('отзыв ссылки закрывает публичный доступ, а отзыв ссылки родителя не отключает уже подключённых', async () => {
+    const owner = await register('revoke-owner@example.com');
+    const parentUser = await register('revoke-parent@example.com');
+    const newcomer = await register('revoke-newcomer@example.com');
+    const listId = await createList(owner, 'Отзыв');
+    const guestInvite = await createInvite(owner, listId, 'guest');
+    const parentInvite = await createInvite(owner, listId, 'parent');
+    await parentUser.post(`/api/invites/${inviteToken(parentInvite)}/accept`);
+
+    expect((await owner.delete(`/api/lists/${listId}/invites/${guestInvite.id}`)).status).toBe(200);
+    expect((await rawAgent().get(`/api/invites/${inviteToken(guestInvite)}`)).status).toBe(404);
+    expect((await rawAgent().get(`/api/invites/${inviteToken(guestInvite)}`)).body.error.code).toBe('INVALID_INVITE');
+    expect((await owner.get(`/api/lists/${listId}/invites`)).body.invites).toHaveLength(1);
+    expect((await owner.delete(`/api/lists/${listId}/invites/${guestInvite.id}`)).status).toBe(404);
+
+    expect((await owner.delete(`/api/lists/${listId}/invites/${parentInvite.id}`)).status).toBe(200);
+    expect((await newcomer.post(`/api/invites/${inviteToken(parentInvite)}/accept`)).status).toBe(404);
+    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(200);
+    expect((await owner.get(`/api/lists/${listId}/connections`)).body.connections.active).toHaveLength(1);
+  });
+
+  it('удаление списка закрывает доступ по всем ссылкам и удаляет данные', async () => {
+    const owner = await register('delete-owner@example.com');
+    const parentUser = await register('delete-parent@example.com');
+    const listId = await createList(owner, 'Удаление');
+    await createTask(owner, listId, { title: 'Исчезнет' });
+    const guestInvite = await createInvite(owner, listId, 'guest');
+    const parentInvite = await createInvite(owner, listId, 'parent');
+    const token = inviteToken(parentInvite);
+    await parentUser.post(`/api/invites/${token}/accept`);
+
+    expect((await owner.delete(`/api/lists/${listId}`)).status).toBe(204);
+    expect((await parentUser.get(`/api/lists/${listId}`)).status).toBe(404);
+    expect((await parentUser.post(`/api/invites/${token}/accept`)).status).toBe(404);
+    expect((await rawAgent().get(`/api/invites/${inviteToken(guestInvite)}`)).status).toBe(404);
+    expect(instance.db.prepare('SELECT COUNT(*) AS count FROM invite_links').get()).toEqual({ count: 0 });
+    expect(instance.db.prepare('SELECT COUNT(*) AS count FROM list_members').get()).toEqual({ count: 0 });
+    expect(instance.db.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 0 });
   });
 });

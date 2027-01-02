@@ -70,18 +70,13 @@ export const reorderListsSchema = z.object({
     .max(5000, 'Слишком много списков'),
 });
 
-export const regenerateKeysSchema = z.object({
-  keyType: z.enum(['parent', 'share', 'both'], {
-    error: 'Укажите тип ключа: parent, share или both',
-  }),
-});
-
-export const redeemKeySchema = z.object({
-  key: z
-    .string({ error: 'Введите ключ доступа' })
-    .trim()
-    .regex(/^(pk|sk)_[A-Za-z0-9_-]{43}$/, 'Ключ выглядит некорректно. Проверьте, что он скопирован полностью'),
-});
+export const createInviteSchema = z
+  .object({
+    kind: z.enum(['guest', 'parent'], {
+      error: 'Укажите тип ссылки: guest или parent',
+    }),
+  })
+  .strict();
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

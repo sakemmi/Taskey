@@ -18,19 +18,21 @@ import {
 import {
   ArrowLeft,
   CalendarX2,
-  KeyRound,
+  Link2,
   ListPlus,
   LoaderCircle,
-  LockKeyhole,
   Plus,
   RefreshCw,
   Settings2,
   ShieldCheck,
+  UserCheck,
+  UserPlus,
 } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 import { Alert } from '../components/Alert';
 import { Button, buttonClasses } from '../components/Button';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { InviteLinkModal } from '../components/InviteLinkModal';
 import { TaskFilters } from '../components/TaskFilters';
 import { TaskDragPreview } from '../components/TaskDragPreview';
 import { TaskItem } from '../components/TaskItem';
@@ -129,6 +131,7 @@ export function TodoListPage() {
   const [isReorderingTasks, setIsReorderingTasks] = useState(false);
   const [activeDragTask, setActiveDragTask] = useState<Task | null>(null);
   const [dragOverlayWidth, setDragOverlayWidth] = useState(0);
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
 
   const taskSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -164,6 +167,7 @@ export function TodoListPage() {
     setIsReorderingTasks(false);
     setActiveDragTask(null);
     setDragOverlayWidth(0);
+    setInviteModalOpen(false);
   }, [listId]);
 
   useEffect(() => {
@@ -210,7 +214,7 @@ export function TodoListPage() {
     // data намеренно не входит в зависимости: эффект запускается изменением списка, фильтров или ревизии.
   }, [listId, query, requestRevision]);
 
-  const canEdit = data?.list.role === 'owner' || data?.list.role === 'editor';
+  const canEdit = data?.list.role === 'owner' || data?.list.role === 'parent';
   const isOwner = data?.list.role === 'owner';
 
   const handleFilterChange = (patch: Partial<TaskFilterState>) => {
@@ -396,24 +400,20 @@ export function TodoListPage() {
     return (
       <div className="mx-auto max-w-xl py-10 text-center sm:py-16">
         <div className="mx-auto grid h-16 w-16 place-items-center rounded-2xl bg-blue-soft text-blue">
-          <KeyRound size={28} aria-hidden="true" />
+          <Link2 size={28} aria-hidden="true" />
         </div>
         <p className="mt-6 text-[11px] font-bold uppercase tracking-[0.2em] text-blue/80">Доступ ограничен</p>
         <h1 className="mt-2 text-[30px] font-extrabold tracking-[-0.04em] text-ink sm:text-[36px]">
           Список недоступен
         </h1>
         <p className="mx-auto mt-3 max-w-md text-[15px] leading-relaxed text-ink-soft">
-          Возможно, владелец отозвал доступ или ключ был перегенерирован. Если у вас есть новый ключ,
-          подключитесь по нему — остальные списки при этом остаются закрыты.
+          Возможно, владелец отключил ваш доступ или отозвал ссылку-приглашение. Если у вас есть новая
+          ссылка, откройте её — остальные списки при этом остаются закрыты.
         </p>
         <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
           <Link to="/" className={buttonClasses('primary', 'md')}>
             <ArrowLeft size={16} aria-hidden="true" />
             К моим спискам
-          </Link>
-          <Link to="/access" className={buttonClasses('secondary', 'md')}>
-            <KeyRound size={16} aria-hidden="true" />
-            Ввести ключ
           </Link>
         </div>
       </div>
@@ -481,9 +481,7 @@ export function TodoListPage() {
   const roleTone =
     list.role === 'owner'
       ? 'bg-forest-soft text-forest'
-      : list.role === 'editor'
-        ? 'bg-sun-soft text-sun-strong'
-        : 'bg-blue-soft text-blue';
+      : 'bg-sun-soft text-sun-strong';
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -505,20 +503,13 @@ export function TodoListPage() {
               )}
             >
               {list.role === 'owner' && <ShieldCheck size={12} aria-hidden="true" />}
-              {list.role === 'editor' && <KeyRound size={12} aria-hidden="true" />}
-              {list.role === 'viewer' && <LockKeyhole size={12} aria-hidden="true" />}
+              {list.role === 'parent' && <UserCheck size={12} aria-hidden="true" />}
               {roleLabel(list.role)}
             </span>
-            {list.accessSource === 'parent' && (
+            {list.role === 'parent' && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] font-bold text-ink-soft">
-                <KeyRound size={12} aria-hidden="true" />
-                Parent Key
-              </span>
-            )}
-            {list.accessSource === 'share' && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] font-bold text-ink-soft">
-                <KeyRound size={12} aria-hidden="true" />
-                Share Key
+                <Link2 size={12} aria-hidden="true" />
+                Доступ по ссылке родителя
               </span>
             )}
           </div>
@@ -540,8 +531,14 @@ export function TodoListPage() {
           {isOwner && (
             <Link to={`/lists/${list.id}/settings`} className={buttonClasses('secondary', 'md')}>
               <Settings2 size={17} aria-hidden="true" />
-              Настройки и ключи
+              Настройки и ссылки
             </Link>
+          )}
+          {canEdit && (
+            <Button variant="secondary" onClick={() => setInviteModalOpen(true)}>
+              <UserPlus size={17} aria-hidden="true" />
+              Пригласить гостя
+            </Button>
           )}
           {canEdit && (
             <Button onClick={openCreateTask}>
@@ -551,13 +548,6 @@ export function TodoListPage() {
           )}
         </div>
       </div>
-
-      {!canEdit && (
-        <Alert tone="info">
-          <span className="font-bold">Режим просмотра.</span> Список открыт по Share Key. Вы можете
-          изучать задачи, применять фильтры и сортировку, но не можете изменять данные.
-        </Alert>
-      )}
 
       {loadError && (
         <Alert tone="error">
@@ -599,18 +589,11 @@ export function TodoListPage() {
                   Обновляем…
                 </span>
               )}
-              {!canEdit ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <LockKeyhole size={13} aria-hidden="true" />
-                  Только просмотр
-                </span>
-              ) : (
-                <span className="hidden sm:inline">
-                  {filters.sort === 'manual'
-                    ? 'Перетаскивайте задачи, удерживая левую кнопку мыши'
-                    : 'Нажмите на название, чтобы изменить'}
-                </span>
-              )}
+              <span className="hidden sm:inline">
+                {filters.sort === 'manual'
+                  ? 'Перетаскивайте задачи, удерживая левую кнопку мыши'
+                  : 'Нажмите на название, чтобы изменить'}
+              </span>
             </div>
           </div>
         )}
@@ -705,6 +688,13 @@ export function TodoListPage() {
         task={taskModal?.task ?? null}
         onClose={() => setTaskModal(null)}
         onSave={handleSaveTask}
+      />
+
+      <InviteLinkModal
+        open={inviteModalOpen}
+        listId={list.id}
+        listTitle={list.title}
+        onClose={() => setInviteModalOpen(false)}
       />
 
       <ConfirmDialog

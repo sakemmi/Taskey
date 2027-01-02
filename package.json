@@ -1,9 +1,9 @@
 {
-  "name": "taskey",
+  "name": "taski",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Todo-приложение со списками задач и доступом по Parent Key / Share Key",
+  "description": "Taski — todo-приложение со списками задач и доступом по ссылкам-приглашениям",
   "engines": {
     "node": ">=24.0.0"
   },

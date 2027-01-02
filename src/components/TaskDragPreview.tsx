@@ -4,7 +4,7 @@ import type { Task } from '../types';
 
 /**
  * «Парящая» карточка, которая следует за курсором через DragOverlay.
- * Не использует хуки сортировки и повторяет ключевые поля строки задачи.
+ * Не использует хуки сортировки и повторяет основные поля строки задачи.
  */
 export function TaskDragPreview({ task }: { task: Task }) {
   const done = task.status === 'DONE';

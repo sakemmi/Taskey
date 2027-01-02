@@ -1,4 +1,4 @@
-import { KeyRound } from 'lucide-react';
+import { Link2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '../lib/utils';
 
@@ -11,7 +11,7 @@ export function LogoMark({ className }: { className?: string }) {
       )}
       aria-hidden="true"
     >
-      <KeyRound size={20} strokeWidth={2.5} />
+      <Link2 size={20} strokeWidth={2.5} />
       <span className="absolute right-[7px] top-[7px] h-1.5 w-1.5 rounded-full bg-lime ring-2 ring-brand" />
     </span>
   );
@@ -34,7 +34,7 @@ export function Logo({
         variant === 'light' && 'focus-visible:ring-lime/60 focus-visible:ring-offset-brand',
         className,
       )}
-      aria-label="Taskey — на главную"
+      aria-label="Taski — на главную"
     >
       <LogoMark />
       <span
@@ -43,7 +43,7 @@ export function Logo({
           variant === 'light' ? 'text-white' : 'text-ink',
         )}
       >
-        Taskey<span className="text-forest">.</span>
+        Taski<span className="text-forest">.</span>
       </span>
     </Link>
   );

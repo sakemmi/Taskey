@@ -78,7 +78,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       secure: parseBoolean(env.SMTP_SECURE, smtpPort === 465),
       user: env.SMTP_USER?.trim() || undefined,
       pass: env.SMTP_PASS || undefined,
-      from: env.SMTP_FROM?.trim() || 'Taskey <no-reply@taskey.local>',
+      from: env.SMTP_FROM?.trim() || 'Taski <no-reply@taski.local>',
     };
   }
 

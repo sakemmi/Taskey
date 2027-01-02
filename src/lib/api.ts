@@ -1,10 +1,12 @@
 import type {
+  AcceptInviteResponse,
   Connections,
-  KeysResponse,
+  Invite,
+  InviteKind,
+  InviteResolution,
   ListMeta,
   ListResponse,
   ListsResponse,
-  RedemptionResult,
   Task,
   TaskInput,
   TaskUpdateInput,
@@ -47,7 +49,7 @@ interface ErrorPayload {
 
 const API_BASE = '/api';
 
-export const UNAUTHORIZED_EVENT = 'taskey:unauthorized';
+export const UNAUTHORIZED_EVENT = 'taski:unauthorized';
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -140,11 +142,15 @@ export const api = {
       request<ListResponse>(`/lists/${id}${query ? `?${query}` : ''}`, { signal }),
     getMeta: (id: string, signal?: AbortSignal) =>
       request<{ list: ListMeta }>(`/lists/${id}/meta`, { signal }),
-    getKeys: (id: string) => request<KeysResponse>(`/lists/${id}/keys`),
-    regenerateKeys: (id: string, keyType: 'parent' | 'share' | 'both') =>
-      request<KeysResponse>(`/lists/${id}/keys/regenerate`, {
+    getInvites: (id: string) => request<{ invites: Invite[] }>(`/lists/${id}/invites`),
+    createInvite: (id: string, kind: InviteKind) =>
+      request<{ invite: Invite }>(`/lists/${id}/invites`, {
         method: 'POST',
-        body: { keyType },
+        body: { kind },
+      }),
+    revokeInvite: (id: string, inviteId: string) =>
+      request<{ invites: Invite[] }>(`/lists/${id}/invites/${inviteId}`, {
+        method: 'DELETE',
       }),
     getConnections: (id: string) =>
       request<{ connections: Connections }>(`/lists/${id}/connections`),
@@ -176,8 +182,15 @@ export const api = {
         body: { taskIds },
       }),
   },
-  access: {
-    redeem: (key: string) =>
-      request<RedemptionResult>('/access/redeem', { method: 'POST', body: { key } }),
+  invites: {
+    resolve: (token: string, query: string, signal?: AbortSignal) =>
+      request<InviteResolution>(
+        `/invites/${encodeURIComponent(token)}${query ? `?${query}` : ''}`,
+        { signal },
+      ),
+    accept: (token: string) =>
+      request<AcceptInviteResponse>(`/invites/${encodeURIComponent(token)}/accept`, {
+        method: 'POST',
+      }),
   },
 };

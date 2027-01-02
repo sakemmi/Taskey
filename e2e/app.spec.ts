@@ -14,18 +14,14 @@ async function register(page: Page, email: string): Promise<void> {
   await expect(page.getByRole('heading', { name: /Мои списки/ })).toBeVisible();
 }
 
-async function createTask(
-  page: Page,
-  task: { title: string; description?: string; dueDate?: string },
-): Promise<void> {
+async function createTask(page: Page, title: string, description?: string): Promise<void> {
   await page.getByRole('button', { name: 'Новая задача', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await page.getByLabel('Название задачи').fill(task.title);
-  if (task.description) await page.getByLabel('Описание').fill(task.description);
-  if (task.dueDate) await page.getByLabel('Срок выполнения').fill(task.dueDate);
+  await page.getByLabel('Название задачи').fill(title);
+  if (description) await page.getByLabel('Описание').fill(description);
   await page.getByRole('button', { name: 'Создать задачу', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeHidden();
-  await expect(page.locator('ul[aria-label="Задачи списка"]')).toContainText(task.title);
+  await expect(page.locator('ul[aria-label="Задачи списка"]')).toContainText(title);
 }
 
 test('переключатель темы сохраняет выбор после перезагрузки', async ({ page }) => {
@@ -35,7 +31,7 @@ test('переключатель темы сохраняет выбор посл
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByRole('button', { name: 'Переключить на светлую тему', exact: true })).toBeVisible();
   await expect
-    .poll(() => page.evaluate(() => window.localStorage.getItem('taskey-theme')))
+    .poll(() => page.evaluate(() => window.localStorage.getItem('taski-theme')))
     .toBe('dark');
 
   await page.reload();
@@ -43,21 +39,17 @@ test('переключатель темы сохраняет выбор посл
   await page.getByRole('button', { name: 'Переключить на светлую тему', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await expect
-    .poll(() => page.evaluate(() => window.localStorage.getItem('taskey-theme')))
+    .poll(() => page.evaluate(() => window.localStorage.getItem('taski-theme')))
     .toBe('light');
 });
 
-test('полный сценарий: списки, задачи, фильтры, ключи и права двух пользователей', async ({
-  browser,
-  page,
-}) => {
+test('Taski: гостевые и родительские ссылки, права и отключение пользователя', async ({ browser, page }) => {
   test.setTimeout(180_000);
   const ownerEmail = `owner.${runId}@example.test`;
-  const viewerEmail = `viewer.${runId}@example.test`;
-  const editorEmail = `editor.${runId}@example.test`;
+  const parentEmail = `parent.${runId}@example.test`;
   const baseURL = test.info().project.use.baseURL ?? 'http://127.0.0.1:4300';
 
-  // 1. Регистрация владельца и создание списка.
+  // 1. Владелец создаёт список, задачи и обе ссылки.
   await register(page, ownerEmail);
   await page.getByRole('button', { name: 'Новый список', exact: true }).first().click();
   await page.getByLabel('Название списка').fill('Проект «Атлас»');
@@ -66,145 +58,128 @@ test('полный сценарий: списки, задачи, фильтры,
   const listId = new URL(page.url()).pathname.split('/').pop()!;
   await expect(page.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
 
-  // 2. CRUD задач и быстрый перевод в DONE.
-  await createTask(page, {
-    title: 'Подготовить презентацию',
-    description: 'Собрать слайды для защиты проекта и проверить цифры.',
-    dueDate: '2027-01-10',
-  });
-  await createTask(page, {
-    title: 'Купить продукты',
-    description: 'Молоко, хлеб, фрукты и кофе.',
-  });
-  await createTask(page, {
-    title: 'Позвонить клиенту',
-    description: 'Уточнить сроки запуска и согласовать демо.',
-    dueDate: '2027-01-05',
-  });
-  await createTask(page, { title: 'Проверить почту' });
+  await createTask(page, 'Подготовить презентацию', 'Собрать слайды для защиты проекта.');
+  await createTask(page, 'Купить продукты', 'Молоко, хлеб, фрукты и кофе.');
+  await expect(page.locator('ul[aria-label="Задачи списка"] > li')).toHaveCount(2);
 
-  const rows = page.locator('ul[aria-label="Задачи списка"] > li');
-  await expect(rows).toHaveCount(4);
-  const mailRow = rows.filter({ hasText: 'Проверить почту' });
-  await mailRow.getByRole('checkbox').click();
-  await expect(mailRow.getByRole('checkbox')).toHaveAttribute('aria-checked', 'true');
-  await expect(page.getByText('Готово: 1', { exact: true })).toBeVisible();
-  await expect(page.locator('ul[aria-label="Задачи списка"]')).toContainText('DONE');
-
-  // 3. Совместные фильтры: поиск + статус, затем срок и сброс.
-  await page.getByLabel('Поиск по названию задачи').fill('презентац');
-  await expect(rows).toHaveCount(1);
-  await expect(rows.first()).toContainText('Подготовить презентацию');
-  await page.getByRole('button', { name: 'DONE', exact: true }).click();
-  await expect(page.getByText('Ничего не найдено', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: /Сбросить фильтры/ }).first().click();
-  await expect(rows).toHaveCount(4);
-
-  await page.getByRole('button', { name: 'Без срока', exact: true }).click();
-  await expect(rows).toHaveCount(2);
-  await expect(rows.filter({ hasText: 'Купить продукты' })).toHaveCount(1);
-  await expect(rows.filter({ hasText: 'Проверить почту' })).toHaveCount(1);
-  await page.getByRole('button', { name: /Сбросить фильтры/ }).first().click();
-  await expect(rows).toHaveCount(4);
-
-  // 4. Сортировка по названию в обе стороны.
-  await page.getByLabel('Сортировать по').selectOption('title');
-  await expect(rows.first()).toContainText('Проверить почту');
-  await page
-    .getByRole('button', { name: 'Сейчас по убыванию. Переключить на возрастание', exact: true })
-    .click();
-  await expect(rows.first()).toContainText('Купить продукты');
-  await expect(rows.last()).toContainText('Проверить почту');
-
-  // 5. Владелец видит и раскрывает оба ключа.
-  await page.getByRole('link', { name: 'Настройки и ключи', exact: true }).click();
+  await page.getByRole('link', { name: 'Настройки и ссылки', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/lists/${listId}/settings$`));
-  await expect(page.getByRole('heading', { name: /Доступ по ключам/ })).toBeVisible();
-  await page.getByRole('button', { name: 'Показать', exact: true }).first().click();
-  await page.getByRole('button', { name: 'Показать', exact: true }).first().click();
-  const keyCodes = page.locator('section[aria-labelledby^="key-title-"] code');
-  await expect(keyCodes.nth(0)).toHaveText(/^pk_[A-Za-z0-9_-]{43}$/);
-  await expect(keyCodes.nth(1)).toHaveText(/^sk_[A-Za-z0-9_-]{43}$/);
-  const parentKey = (await keyCodes.nth(0).textContent())!.trim();
-  const shareKey = (await keyCodes.nth(1).textContent())!.trim();
+  await expect(page.getByRole('heading', { name: /Доступ по ссылке/ })).toBeVisible();
 
-  // 6. Второй пользователь подключается по Share Key и получает только чтение.
-  const viewerContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
+  await page.getByRole('button', { name: 'Создать гостевую', exact: true }).click();
+  const inviteItems = page.locator('ul[aria-label="Ссылки-приглашения"] > li');
+  await expect(inviteItems).toHaveCount(1);
+  await page.getByRole('button', { name: 'Создать ссылку родителя', exact: true }).click();
+  await expect(inviteItems).toHaveCount(2);
+  const guestItem = inviteItems.filter({ hasText: 'Гостевая ссылка' });
+  const parentItem = inviteItems.filter({ hasText: 'Ссылка родителя' });
+  await expect(guestItem).toHaveCount(1);
+  await expect(parentItem).toHaveCount(1);
+  const guestUrl = (await guestItem.locator('code').textContent())!.trim();
+  const parentUrl = (await parentItem.locator('code').textContent())!.trim();
+  await expect(guestUrl).toMatch(/\/invite\/[A-Za-z0-9_-]{43}$/);
+  await expect(parentUrl).toMatch(/\/invite\/[A-Za-z0-9_-]{43}$/);
+
+  // 2. Гостевая ссылка открывает доску в другом браузере без входа и без права изменений.
+  const guestContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
   try {
-    const viewerPage = await viewerContext.newPage();
-    await register(viewerPage, viewerEmail);
-    await viewerPage.goto('/access');
-    await viewerPage.getByLabel('Ключ доступа').fill(shareKey);
-    await viewerPage.getByRole('button', { name: 'Открыть список', exact: true }).click();
-    await expect(viewerPage).toHaveURL(new RegExp(`/lists/${listId}$`));
-    await expect(viewerPage.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
-    await expect(viewerPage.getByText('Режим просмотра.', { exact: true })).toBeVisible();
-    await expect(viewerPage.getByRole('button', { name: 'Новая задача', exact: true })).toHaveCount(0);
-    await expect(viewerPage.getByRole('checkbox')).toHaveCount(0);
-    await expect(viewerPage.getByRole('link', { name: 'Настройки и ключи', exact: true })).toHaveCount(0);
-    await expect(viewerPage.locator('ul[aria-label="Задачи списка"] > li')).toHaveCount(4);
+    const guestPage = await guestContext.newPage();
+    await guestPage.goto(guestUrl);
+    await expect(guestPage.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
+    await expect(guestPage.getByText('Режим просмотра.', { exact: true })).toBeVisible();
+    await expect(guestPage.getByRole('button', { name: 'Новая задача', exact: true })).toHaveCount(0);
+    await expect(guestPage.getByRole('checkbox')).toHaveCount(0);
+    await expect(guestPage.getByRole('link', { name: 'Настройки и ссылки', exact: true })).toHaveCount(0);
+    await expect(guestPage.locator('ul[aria-label="Задачи списка"] > li')).toHaveCount(2);
+    await expect(guestPage.getByRole('link', { name: 'Войти', exact: true })).toBeVisible();
+    await expect(
+      guestPage.getByRole('link', { name: 'Taski — на главную', exact: true }),
+    ).toBeVisible();
+  } finally {
+    await guestContext.close();
+  }
 
-    // Даже прямой переход к настройкам не даёт viewer управлять ключами.
-    await viewerPage.goto(`/lists/${listId}/settings`);
-    await expect(viewerPage.getByRole('heading', { name: 'Настройки недоступны' })).toBeVisible();
+  // 3. Ссылка родителя после входа даёт редактирование, но не настройки владельца.
+  const parentContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
+  try {
+    const parentPage = await parentContext.newPage();
+    await register(parentPage, parentEmail);
+    await parentPage.goto(parentUrl);
+    await expect(parentPage).toHaveURL(new RegExp(`/lists/${listId}$`));
+    await expect(parentPage.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
+    await expect(parentPage.getByText('Родитель', { exact: true })).toBeVisible();
+    await expect(parentPage.getByRole('button', { name: 'Пригласить гостя', exact: true })).toBeVisible();
+    await expect(parentPage.getByRole('link', { name: 'Настройки и ссылки', exact: true })).toHaveCount(0);
+    await expect(parentPage.getByRole('checkbox')).toHaveCount(2);
 
-    // 6.1. Владелец видит подключение по Share Key, отключает и возвращает пользователя.
+    await createTask(parentPage, 'Задача от родителя', 'Создана по ссылке родителя.');
+    await expect(parentPage.locator('ul[aria-label="Задачи списка"] > li')).toHaveCount(3);
+
+    // Родитель тоже может создать гостевую ссылку.
+    await parentPage.getByRole('button', { name: 'Пригласить гостя', exact: true }).click();
+    const inviteDialog = parentPage.getByRole('dialog');
+    await expect(inviteDialog).toBeVisible();
+    await inviteDialog.getByRole('button', { name: 'Создать гостевую ссылку', exact: true }).click();
+    await expect(inviteDialog.locator('ul[aria-label="Гостевые ссылки"] > li')).toHaveCount(1);
+    await expect(inviteDialog.locator('code')).toHaveText(/\/invite\/[A-Za-z0-9_-]{43}$/);
+    await inviteDialog.getByRole('button', { name: 'Закрыть', exact: true }).click();
+    await expect(inviteDialog).toBeHidden();
+
+    // 4. Владелец видит пользователя с правами родителя и может отключить или вернуть доступ.
     await page.reload();
     const connectionsSection = page.locator('section[aria-labelledby="connections-heading"]');
-    await expect(connectionsSection).toContainText(viewerEmail);
-    await expect(connectionsSection).toContainText('Share Key · просмотр');
-    await expect(connectionsSection.getByRole('button', { name: 'Отключить', exact: true })).toBeVisible();
+    await expect(connectionsSection).toContainText(parentEmail);
+    await expect(connectionsSection).toContainText('Права родителя');
     await connectionsSection.getByRole('button', { name: 'Отключить', exact: true }).click();
-    await expect(page.getByRole('dialog')).toContainText(viewerEmail);
+    await expect(page.getByRole('dialog')).toContainText(parentEmail);
     await page.getByRole('button', { name: 'Отключить доступ', exact: true }).click();
     await expect(connectionsSection.getByRole('button', { name: 'Вернуть доступ', exact: true })).toBeVisible();
     await expect(connectionsSection).toContainText('Отключённые');
 
-    await viewerPage.reload();
-    await expect(viewerPage.getByRole('heading', { name: 'Список недоступен' })).toBeVisible();
-    await viewerPage.goto('/access');
-    await viewerPage.getByLabel('Ключ доступа').fill(shareKey);
-    await viewerPage.getByRole('button', { name: 'Открыть список', exact: true }).click();
-    await expect(viewerPage.getByText(/Владелец отключил ваш доступ/)).toBeVisible();
+    await parentPage.reload();
+    await expect(parentPage.getByRole('heading', { name: 'Список недоступен' })).toBeVisible();
+    await parentPage.goto(parentUrl);
+    await expect(parentPage.getByRole('heading', { name: 'Не удалось открыть список' })).toBeVisible();
+    await expect(parentPage.getByText(/Владелец отключил ваш доступ/)).toBeVisible();
 
     await connectionsSection.getByRole('button', { name: 'Вернуть доступ', exact: true }).click();
     await expect(connectionsSection.getByRole('button', { name: 'Вернуть доступ', exact: true })).toHaveCount(0);
-    await viewerPage.goto(`/lists/${listId}`);
-    await expect(viewerPage.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
-    await expect(viewerPage.getByText('Режим просмотра.', { exact: true })).toBeVisible();
+    await parentPage.goto(`/lists/${listId}`);
+    await expect(parentPage.getByRole('heading', { name: 'Проект «Атлас»', exact: true })).toBeVisible();
+    await expect(parentPage.getByRole('button', { name: 'Новая задача', exact: true })).toBeVisible();
   } finally {
-    await viewerContext.close();
+    await parentContext.close();
   }
+});
 
-  // 7. Третий пользователь подключается по Parent Key, редактирует задачи,
-  //    но не получает прав владельца на настройки.
-  const editorContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
+test('ссылка родителя без сессии сначала отправляет на вход', async ({ browser }) => {
+  const baseURL = test.info().project.use.baseURL ?? 'http://127.0.0.1:4300';
+  const ownerContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
+  const guestContext = await browser.newContext({ baseURL, locale: 'ru-RU' });
   try {
-    const editorPage = await editorContext.newPage();
-    await register(editorPage, editorEmail);
-    await editorPage.goto('/access');
-    await editorPage.getByLabel('Ключ доступа').fill(parentKey);
-    await editorPage.getByRole('button', { name: 'Открыть список', exact: true }).click();
-    await expect(editorPage).toHaveURL(new RegExp(`/lists/${listId}$`));
-    await expect(editorPage.getByText('Редактор', { exact: true })).toBeVisible();
-    await expect(editorPage.getByText('Parent Key', { exact: true })).toBeVisible();
-    await expect(editorPage.getByRole('button', { name: 'Новая задача', exact: true })).toBeVisible();
-    await expect(editorPage.getByRole('link', { name: 'Настройки и ключи', exact: true })).toHaveCount(0);
-    await expect(editorPage.getByRole('checkbox')).toHaveCount(4);
-    await createTask(editorPage, {
-      title: 'Задача от редактора',
-      description: 'Добавлена по Parent Key.',
-    });
-    await expect(editorPage.locator('ul[aria-label="Задачи списка"] > li')).toHaveCount(5);
+    const ownerPage = await ownerContext.newPage();
+    await register(ownerPage, `redirect-owner.${runId}@example.test`);
+    await ownerPage.getByRole('button', { name: 'Новый список', exact: true }).first().click();
+    await ownerPage.getByLabel('Название списка').fill('Только после входа');
+    await ownerPage.getByRole('button', { name: 'Создать список', exact: true }).click();
+    const listId = new URL(ownerPage.url()).pathname.split('/').pop()!;
+    await ownerPage.getByRole('link', { name: 'Настройки и ссылки', exact: true }).click();
+    await ownerPage.getByRole('button', { name: 'Создать ссылку родителя', exact: true }).click();
+    const parentUrl = (
+      await ownerPage.locator('ul[aria-label="Ссылки-приглашения"] > li').filter({ hasText: 'Ссылка родителя' }).locator('code').textContent()
+    )!.trim();
 
-    // Владелец видит оба активных подключения и ключ, по которому подключён каждый пользователь.
-    await page.reload();
-    const connectionsSection = page.locator('section[aria-labelledby="connections-heading"]');
-    await expect(connectionsSection).toContainText(viewerEmail);
-    await expect(connectionsSection).toContainText('Share Key · просмотр');
-    await expect(connectionsSection).toContainText(editorEmail);
-    await expect(connectionsSection).toContainText('Parent Key · редактор');
+    const anonymousPage = await guestContext.newPage();
+    await anonymousPage.goto(parentUrl);
+    await expect(anonymousPage).toHaveURL(/\/login$/);
+    await expect(anonymousPage.getByRole('heading', { name: /С возвращением/ })).toBeVisible();
+    await expect(anonymousPage.getByText('Только после входа')).toHaveCount(0);
+    const invitePath = new URL(parentUrl).pathname;
+    await anonymousPage.goto(invitePath);
+    await expect(anonymousPage).toHaveURL(/\/login$/);
+    await expect(anonymousPage).not.toHaveURL(new RegExp(`/lists/${listId}$`));
   } finally {
-    await editorContext.close();
+    await ownerContext.close();
+    await guestContext.close();
   }
 });

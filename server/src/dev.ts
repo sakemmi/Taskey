@@ -25,7 +25,7 @@ const instance = createApp({
 });
 
 const apiServer = instance.app.listen(config.port, config.host, () => {
-  console.log(`Taskey API: http://${config.host}:${config.port}`);
+  console.log(`Taski API: http://${config.host}:${config.port}`);
   console.log(`База данных: ${config.dbPath}`);
 });
 
@@ -74,7 +74,7 @@ try {
     },
   });
   await viteServer.listen();
-  console.log(`Taskey Web: http://localhost:${vitePort}`);
+  console.log(`Taski Web: http://localhost:${vitePort}`);
   console.log('Режим разработки: Vite HMR + API в одном процессе.');
 } catch (error) {
   console.error('Не удалось запустить Vite dev server:', error);

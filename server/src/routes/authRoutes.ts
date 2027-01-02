@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { Response } from 'express';
 import {
+  LEGACY_SESSION_COOKIE,
   SESSION_COOKIE,
   createRequireAuth,
   readSessionToken,
@@ -36,12 +37,14 @@ function setSessionCookie(res: Response, token: string, expiresAt: string, secur
 }
 
 function clearSessionCookie(res: Response, secure: boolean): void {
-  res.clearCookie(SESSION_COOKIE, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure,
-    path: '/',
-  });
+  for (const name of [SESSION_COOKIE, LEGACY_SESSION_COOKIE]) {
+    res.clearCookie(name, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure,
+      path: '/',
+    });
+  }
 }
 
 export function createAuthRouter(deps: AuthRouterDeps): Router {

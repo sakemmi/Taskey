@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { ArrowLeft, KeyRound, MailCheck } from 'lucide-react';
+import { ArrowLeft, AtSign, MailCheck } from 'lucide-react';
 import { Link, Navigate } from 'react-router-dom';
 import { Alert } from '../components/Alert';
 import { AuthHeading } from '../components/AuthHeading';
@@ -100,7 +100,7 @@ export function ForgotPasswordPage() {
         ) : (
           <>
             <AuthHeading
-              icon={KeyRound}
+              icon={AtSign}
               eyebrow="Восстановление доступа"
               title={
                 <>

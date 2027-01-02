@@ -1,23 +1,17 @@
-import { generateAccessKey, generateId } from '../crypto.js';
-import type { AccessKeyKind, CryptoService } from '../crypto.js';
+import { generateId, generateInviteToken } from '../crypto.js';
+import type { CryptoService } from '../crypto.js';
 import { withTransaction } from '../db/index.js';
 import type { Db } from '../db/index.js';
 import { AppError, forbidden, notFound } from '../errors.js';
 
-export type ListRole = 'owner' | 'editor' | 'viewer';
-export type AccessSource = 'owner' | 'parent' | 'share';
+export type ListRole = 'owner' | 'parent';
 export type AccessRequirement = 'view' | 'edit' | 'owner';
+export type InviteKind = 'guest' | 'parent';
 
 export interface ListRow {
   id: string;
   owner_id: string;
   title: string;
-  parent_key_hash: string;
-  share_key_hash: string;
-  parent_key_enc: string;
-  share_key_enc: string;
-  parent_key_version: number;
-  share_key_version: number;
   position: number;
   created_at: string;
   updated_at: string;
@@ -27,7 +21,6 @@ export interface ListAccess {
   list: ListRow;
   role: ListRole;
   isOwner: boolean;
-  source: AccessSource;
 }
 
 export interface ListMeta {
@@ -35,7 +28,6 @@ export interface ListMeta {
   title: string;
   role: ListRole;
   isOwner: boolean;
-  accessSource: AccessSource;
   createdAt: string;
   updatedAt: string;
 }
@@ -47,22 +39,42 @@ export interface ListSummary extends ListMeta {
   todoTasks: number;
 }
 
-export interface ListKeys {
-  parentKey: string;
-  shareKey: string;
+export interface InviteDto {
+  id: string;
+  kind: InviteKind;
+  path: string;
+  createdAt: string;
+  createdByEmail: string;
+  createdByMe: boolean;
 }
 
-export interface RedemptionResult {
+export interface InviteRow {
+  id: string;
+  todo_list_id: string;
+  kind: InviteKind;
+  token_hash: string;
+  token_enc: string;
+  created_by_user_id: string;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface InviteContext {
+  invite: InviteRow;
+  list: ListRow;
+}
+
+export interface ParentAcceptResult {
   listId: string;
   title: string;
-  role: ListRole;
+  role: 'owner' | 'parent';
 }
 
 export interface ConnectionDto {
   userId: string;
   email: string;
-  role: 'editor' | 'viewer';
-  keyType: 'parent' | 'share';
+  role: 'parent';
+  linkId: string | null;
   connectedAt: string;
   updatedAt: string;
   revokedAt: string | null;
@@ -83,28 +95,27 @@ interface ListCountRow {
   done_tasks: number;
 }
 
-interface SharedListRow extends ListCountRow {
-  role: 'editor' | 'viewer';
-  source: 'parent' | 'share';
-  granted_at: string;
+interface InviteWithCreatorRow extends InviteRow {
+  creator_email: string;
 }
 
-interface GrantRow {
+interface MemberRow {
   id: string;
-  role: 'editor' | 'viewer';
-  source: 'parent' | 'share';
+  role: string;
   revoked_at: string | null;
 }
 
 interface ConnectionRow {
   user_id: string;
   email: string;
-  role: 'editor' | 'viewer';
-  source: 'parent' | 'share';
+  role: string;
+  source_link_id: string | null;
   created_at: string;
   updated_at: string;
   revoked_at: string | null;
 }
+
+const INVITE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 export function listMetaFromAccess(access: ListAccess): ListMeta {
   return {
@@ -112,7 +123,6 @@ export function listMetaFromAccess(access: ListAccess): ListMeta {
     title: access.list.title,
     role: access.role,
     isOwner: access.isOwner,
-    accessSource: access.source,
     createdAt: access.list.created_at,
     updatedAt: access.list.updated_at,
   };
@@ -120,12 +130,16 @@ export function listMetaFromAccess(access: ListAccess): ListMeta {
 
 export function roleAllows(role: ListRole, requirement: AccessRequirement): boolean {
   if (requirement === 'view') return true;
-  if (requirement === 'edit') return role === 'owner' || role === 'editor';
+  if (requirement === 'edit') return role === 'owner' || role === 'parent';
   return role === 'owner';
 }
 
-function keyAad(listId: string, kind: AccessKeyKind): string {
-  return `todo-list:${listId}:${kind}-key`;
+function inviteInvalid(): AppError {
+  return new AppError(404, 'INVALID_INVITE', 'Ссылка-приглашение не найдена или больше не действует');
+}
+
+function inviteNotFound(): AppError {
+  return new AppError(404, 'INVITE_NOT_FOUND', 'Ссылка-приглашение не найдена или уже отозвана');
 }
 
 export class ListService {
@@ -134,27 +148,26 @@ export class ListService {
     private readonly crypto: CryptoService,
   ) {}
 
+  private inviteAad(inviteId: string): string {
+    return `invite-link:${inviteId}`;
+  }
+
   getAccess(userId: string, listId: string): ListAccess | null {
     const list = this.db
       .prepare('SELECT * FROM todo_lists WHERE id = ?')
       .get(listId) as unknown as ListRow | undefined;
     if (!list) return null;
     if (list.owner_id === userId) {
-      return { list, role: 'owner', isOwner: true, source: 'owner' };
+      return { list, role: 'owner', isOwner: true };
     }
-    // Грант действителен только для той версии ключа, по которой он был выдан.
-    const grant = this.db
+    const member = this.db
       .prepare(
-        `SELECT id, role, source FROM list_access
-         WHERE todo_list_id = ? AND user_id = ?
-           AND revoked_at IS NULL
-           AND ((source = 'parent' AND key_version = ?) OR (source = 'share' AND key_version = ?))`,
+        `SELECT id, role, revoked_at FROM list_members
+         WHERE todo_list_id = ? AND user_id = ? AND revoked_at IS NULL`,
       )
-      .get(listId, userId, list.parent_key_version, list.share_key_version) as unknown as
-      | GrantRow
-      | undefined;
-    if (!grant) return null;
-    return { list, role: grant.role, isOwner: false, source: grant.source };
+      .get(listId, userId) as unknown as MemberRow | undefined;
+    if (!member) return null;
+    return { list, role: 'parent', isOwner: false };
   }
 
   requireAccess(userId: string, listId: string, requirement: AccessRequirement): ListAccess {
@@ -164,7 +177,7 @@ export class ListService {
       throw forbidden(
         requirement === 'owner'
           ? 'Это действие доступно только владельцу списка'
-          : 'Недостаточно прав: доступ к этому списку открыт только для чтения',
+          : 'Недостаточно прав для этого действия',
       );
     }
     return access;
@@ -185,18 +198,14 @@ export class ListService {
     const sharedRows = this.db
       .prepare(
         `SELECT l.id, l.title, l.position, l.created_at, l.updated_at,
-           la.role AS role, la.source AS source, la.created_at AS granted_at,
            (SELECT COUNT(*) FROM tasks t WHERE t.todo_list_id = l.id) AS total_tasks,
            (SELECT COUNT(*) FROM tasks t WHERE t.todo_list_id = l.id AND t.status = 'DONE') AS done_tasks
-         FROM list_access la
-         JOIN todo_lists l ON l.id = la.todo_list_id
-         WHERE la.user_id = ? AND l.owner_id <> ?
-           AND la.revoked_at IS NULL
-           AND ((la.source = 'parent' AND la.key_version = l.parent_key_version)
-             OR (la.source = 'share' AND la.key_version = l.share_key_version))
+         FROM list_members lm
+         JOIN todo_lists l ON l.id = lm.todo_list_id
+         WHERE lm.user_id = ? AND l.owner_id <> ? AND lm.revoked_at IS NULL
          ORDER BY l.updated_at DESC`,
       )
-      .all(userId, userId) as unknown as SharedListRow[];
+      .all(userId, userId) as unknown as ListCountRow[];
 
     const mapCounts = (row: ListCountRow) => ({
       totalTasks: row.total_tasks,
@@ -210,7 +219,6 @@ export class ListService {
         title: row.title,
         role: 'owner' as const,
         isOwner: true,
-        accessSource: 'owner' as const,
         position: row.position,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -219,9 +227,8 @@ export class ListService {
       shared: sharedRows.map((row) => ({
         id: row.id,
         title: row.title,
-        role: row.role,
+        role: 'parent' as const,
         isOwner: false,
-        accessSource: row.source,
         position: null,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -233,37 +240,23 @@ export class ListService {
   createList(ownerId: string, title: string): ListMeta {
     const id = generateId();
     const now = new Date().toISOString();
-    const parentKey = generateAccessKey('parent');
-    const shareKey = generateAccessKey('share');
-    const parentKeyHash = this.crypto.hashAccessKey(parentKey);
-    const shareKeyHash = this.crypto.hashAccessKey(shareKey);
-    const parentKeyEnc = this.crypto.encryptAccessKey(parentKey, keyAad(id, 'parent'));
-    const shareKeyEnc = this.crypto.encryptAccessKey(shareKey, keyAad(id, 'share'));
-
     withTransaction(this.db, () => {
       const row = this.db
         .prepare('SELECT COALESCE(MAX(position), -1) AS max_position FROM todo_lists WHERE owner_id = ?')
         .get(ownerId) as unknown as { max_position: number };
+      // В унаследованной схеме остались обязательные технические колонки;
+      // они больше не используются и заполняются уникальными заглушками.
       this.db
         .prepare(
           `INSERT INTO todo_lists (
              id, owner_id, title, parent_key_hash, share_key_hash,
-             parent_key_enc, share_key_enc, parent_key_version, share_key_version,
-             position, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+             parent_key_enc, share_key_enc, position, created_at, updated_at
+           ) VALUES (
+             ?, ?, ?, lower(hex(randomblob(32))), lower(hex(randomblob(32))),
+             'unused', 'unused', ?, ?, ?
+           )`,
         )
-        .run(
-          id,
-          ownerId,
-          title,
-          parentKeyHash,
-          shareKeyHash,
-          parentKeyEnc,
-          shareKeyEnc,
-          row.max_position + 1,
-          now,
-          now,
-        );
+        .run(id, ownerId, title, row.max_position + 1, now, now);
     });
 
     return {
@@ -271,7 +264,6 @@ export class ListService {
       title,
       role: 'owner',
       isOwner: true,
-      accessSource: 'owner',
       createdAt: now,
       updatedAt: now,
     };
@@ -309,94 +301,175 @@ export class ListService {
     });
   }
 
-  private readKeys(list: ListRow): ListKeys {
+  private toInviteDto(row: InviteWithCreatorRow, currentUserId: string): InviteDto {
+    let token: string;
     try {
-      return {
-        parentKey: this.crypto.decryptAccessKey(list.parent_key_enc, keyAad(list.id, 'parent')),
-        shareKey: this.crypto.decryptAccessKey(list.share_key_enc, keyAad(list.id, 'share')),
-      };
+      token = this.crypto.decryptInviteToken(row.token_enc, this.inviteAad(row.id));
     } catch {
       throw new AppError(
         500,
-        'KEY_DECRYPTION_FAILED',
-        'Не удалось прочитать ключи списка. Проверьте, что APP_SECRET не менялся после создания списка',
+        'INVITE_READ_FAILED',
+        'Не удалось прочитать ссылку-приглашение. Проверьте, что APP_SECRET не менялся после её создания',
       );
     }
+    return {
+      id: row.id,
+      kind: row.kind,
+      path: `/invite/${token}`,
+      createdAt: row.created_at,
+      createdByEmail: row.creator_email,
+      createdByMe: row.created_by_user_id === currentUserId,
+    };
   }
 
-  getKeys(listId: string): ListKeys {
+  listInvites(userId: string, listId: string): InviteDto[] {
+    const access = this.getAccess(userId, listId);
+    if (!access) throw notFound('list');
+    const rows = this.db
+      .prepare(
+        `SELECT il.*, u.email AS creator_email
+         FROM invite_links il
+         JOIN users u ON u.id = il.created_by_user_id
+         WHERE il.todo_list_id = ? AND il.revoked_at IS NULL
+         ORDER BY il.created_at DESC, il.id DESC`,
+      )
+      .all(listId) as unknown as InviteWithCreatorRow[];
+    return rows
+      .filter(
+        (row) =>
+          access.role === 'owner' ||
+          (row.kind === 'guest' && row.created_by_user_id === userId),
+      )
+      .map((row) => this.toInviteDto(row, userId));
+  }
+
+  createInvite(userId: string, listId: string, kind: InviteKind): InviteDto {
+    const access = this.getAccess(userId, listId);
+    if (!access) throw notFound('list');
+    if (kind === 'parent' && access.role !== 'owner') {
+      throw forbidden('Создавать ссылки родителя может только владелец списка');
+    }
+    const id = generateId();
+    const token = generateInviteToken();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO invite_links (
+           id, todo_list_id, kind, token_hash, token_enc, created_by_user_id, created_at, revoked_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        listId,
+        kind,
+        this.crypto.hashInviteToken(token),
+        this.crypto.encryptInviteToken(token, this.inviteAad(id)),
+        userId,
+        now,
+      );
+    const creator = this.db.prepare('SELECT email FROM users WHERE id = ?').get(userId) as unknown as
+      | { email: string }
+      | undefined;
+    return {
+      id,
+      kind,
+      path: `/invite/${token}`,
+      createdAt: now,
+      createdByEmail: creator?.email ?? '',
+      createdByMe: true,
+    };
+  }
+
+  revokeInvite(userId: string, listId: string, inviteId: string): void {
+    const access = this.getAccess(userId, listId);
+    if (!access) throw notFound('list');
+    const invite = this.db
+      .prepare(
+        'SELECT * FROM invite_links WHERE id = ? AND todo_list_id = ? AND revoked_at IS NULL',
+      )
+      .get(inviteId, listId) as unknown as InviteRow | undefined;
+    if (
+      !invite ||
+      (access.role !== 'owner' &&
+        (invite.kind !== 'guest' || invite.created_by_user_id !== userId))
+    ) {
+      throw inviteNotFound();
+    }
+    this.db
+      .prepare('UPDATE invite_links SET revoked_at = ? WHERE id = ? AND todo_list_id = ?')
+      .run(new Date().toISOString(), inviteId, listId);
+  }
+
+  getInviteContext(token: string): InviteContext {
+    if (!INVITE_TOKEN_PATTERN.test(token)) throw inviteInvalid();
+    const invite = this.db
+      .prepare('SELECT * FROM invite_links WHERE token_hash = ? AND revoked_at IS NULL')
+      .get(this.crypto.hashInviteToken(token)) as unknown as InviteRow | undefined;
+    if (!invite) throw inviteInvalid();
     const list = this.db
       .prepare('SELECT * FROM todo_lists WHERE id = ?')
-      .get(listId) as unknown as ListRow | undefined;
-    if (!list) throw notFound('list');
-    return this.readKeys(list);
+      .get(invite.todo_list_id) as unknown as ListRow | undefined;
+    if (!list) throw inviteInvalid();
+    return { invite, list };
   }
 
-  regenerateKeys(listId: string, keyType: 'parent' | 'share' | 'both'): ListKeys {
+  acceptParentInvite(token: string, userId: string): ParentAcceptResult {
+    const { invite, list } = this.getInviteContext(token);
+    if (invite.kind !== 'parent') {
+      throw new AppError(
+        400,
+        'NOT_PARENT_INVITE',
+        'Это гостевая ссылка: по ней доступен только просмотр',
+      );
+    }
+    if (list.owner_id === userId) {
+      return { listId: list.id, title: list.title, role: 'owner' };
+    }
+    const now = new Date().toISOString();
     withTransaction(this.db, () => {
-      const list = this.db
-        .prepare('SELECT * FROM todo_lists WHERE id = ?')
-        .get(listId) as unknown as ListRow | undefined;
-      if (!list) throw notFound('list');
-      const now = new Date().toISOString();
-      const regenerateParent = keyType === 'parent' || keyType === 'both';
-      const regenerateShare = keyType === 'share' || keyType === 'both';
-
-      if (regenerateParent) {
-        const key = generateAccessKey('parent');
-        this.db
-          .prepare(
-            `UPDATE todo_lists
-             SET parent_key_hash = ?, parent_key_enc = ?, parent_key_version = parent_key_version + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            this.crypto.hashAccessKey(key),
-            this.crypto.encryptAccessKey(key, keyAad(listId, 'parent')),
-            now,
-            listId,
-          );
-        this.db
-          .prepare("DELETE FROM list_access WHERE todo_list_id = ? AND source = 'parent'")
-          .run(listId);
+      const existing = this.db
+        .prepare('SELECT id, role, revoked_at FROM list_members WHERE todo_list_id = ? AND user_id = ?')
+        .get(list.id, userId) as unknown as MemberRow | undefined;
+      if (existing?.revoked_at) {
+        throw new AppError(
+          403,
+          'ACCESS_REVOKED',
+          'Владелец отключил ваш доступ к этому списку. Попросите владельца восстановить доступ',
+        );
       }
-      if (regenerateShare) {
-        const key = generateAccessKey('share');
+      if (existing) {
         this.db
-          .prepare(
-            `UPDATE todo_lists
-             SET share_key_hash = ?, share_key_enc = ?, share_key_version = share_key_version + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            this.crypto.hashAccessKey(key),
-            this.crypto.encryptAccessKey(key, keyAad(listId, 'share')),
-            now,
-            listId,
-          );
-        this.db
-          .prepare("DELETE FROM list_access WHERE todo_list_id = ? AND source = 'share'")
-          .run(listId);
+          .prepare('UPDATE list_members SET updated_at = ? WHERE id = ?')
+          .run(now, existing.id);
+        return;
       }
+      this.db
+        .prepare(
+          `INSERT INTO list_members (
+             id, todo_list_id, user_id, role, source_link_id, created_at, updated_at, revoked_at
+           ) VALUES (?, ?, ?, 'parent', ?, ?, ?, NULL)`,
+        )
+        .run(generateId(), list.id, userId, invite.id, now, now);
     });
-    return this.getKeys(listId);
+    return { listId: list.id, title: list.title, role: 'parent' };
   }
 
   listConnections(listId: string): ConnectionsResult {
     const rows = this.db
       .prepare(
-        `SELECT la.user_id, u.email, la.role, la.source, la.created_at, la.updated_at, la.revoked_at
-         FROM list_access la
-         JOIN users u ON u.id = la.user_id
-         WHERE la.todo_list_id = ?
-         ORDER BY la.updated_at DESC`,
+        `SELECT lm.user_id, u.email, lm.role, lm.source_link_id,
+           lm.created_at, lm.updated_at, lm.revoked_at
+         FROM list_members lm
+         JOIN users u ON u.id = lm.user_id
+         WHERE lm.todo_list_id = ?
+         ORDER BY lm.updated_at DESC`,
       )
       .all(listId) as unknown as ConnectionRow[];
     const connections: ConnectionDto[] = rows.map((row) => ({
       userId: row.user_id,
       email: row.email,
-      role: row.role,
-      keyType: row.source,
+      role: 'parent',
+      linkId: row.source_link_id,
       connectedAt: row.created_at,
       updatedAt: row.updated_at,
       revokedAt: row.revoked_at,
@@ -411,7 +484,7 @@ export class ListService {
     const now = new Date().toISOString();
     const result = this.db
       .prepare(
-        `UPDATE list_access SET revoked_at = ?, updated_at = ?
+        `UPDATE list_members SET revoked_at = ?, updated_at = ?
          WHERE todo_list_id = ? AND user_id = ? AND revoked_at IS NULL`,
       )
       .run(now, now, listId, userId);
@@ -424,67 +497,12 @@ export class ListService {
     const now = new Date().toISOString();
     const result = this.db
       .prepare(
-        `UPDATE list_access SET revoked_at = NULL, updated_at = ?
+        `UPDATE list_members SET revoked_at = NULL, updated_at = ?
          WHERE todo_list_id = ? AND user_id = ? AND revoked_at IS NOT NULL`,
       )
       .run(now, listId, userId);
     if (result.changes === 0) {
       throw new AppError(404, 'CONNECTION_NOT_FOUND', 'Отключённый пользователь не найден');
     }
-  }
-
-  redeemKey(userId: string, key: string): RedemptionResult {
-    const kind: AccessKeyKind = key.startsWith('pk_') ? 'parent' : 'share';
-    const hash = this.crypto.hashAccessKey(key);
-    const column = kind === 'parent' ? 'parent_key_hash' : 'share_key_hash';
-    const list = this.db
-      .prepare(`SELECT * FROM todo_lists WHERE ${column} = ?`)
-      .get(hash) as unknown as ListRow | undefined;
-    if (!list) {
-      throw new AppError(404, 'INVALID_KEY', 'Ключ не найден или больше не действует');
-    }
-    if (list.owner_id === userId) {
-      return { listId: list.id, title: list.title, role: 'owner' };
-    }
-    const requestedRole: 'editor' | 'viewer' = kind === 'parent' ? 'editor' : 'viewer';
-    const keyVersion = kind === 'parent' ? list.parent_key_version : list.share_key_version;
-    const now = new Date().toISOString();
-
-    let effectiveRole: 'editor' | 'viewer' = requestedRole;
-    withTransaction(this.db, () => {
-      const existing = this.db
-        .prepare(
-          'SELECT id, role, source, revoked_at FROM list_access WHERE todo_list_id = ? AND user_id = ?',
-        )
-        .get(list.id, userId) as unknown as GrantRow | undefined;
-      if (existing?.revoked_at) {
-        throw new AppError(
-          403,
-          'ACCESS_REVOKED',
-          'Владелец отключил ваш доступ к этому списку. Попросите владельца восстановить доступ',
-        );
-      }
-      // Повторное подключение по Share Key не должно понижать уже выданные права редактора.
-      if (existing && existing.role === 'editor' && requestedRole === 'viewer') {
-        effectiveRole = 'editor';
-        return;
-      }
-      if (existing) {
-        this.db
-          .prepare(
-            'UPDATE list_access SET role = ?, source = ?, key_version = ?, updated_at = ? WHERE id = ?',
-          )
-          .run(requestedRole, kind, keyVersion, now, existing.id);
-      } else {
-        this.db
-          .prepare(
-            `INSERT INTO list_access (id, todo_list_id, user_id, role, source, key_version, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(generateId(), list.id, userId, requestedRole, kind, keyVersion, now, now);
-      }
-    });
-
-    return { listId: list.id, title: list.title, role: effectiveRole };
   }
 }

@@ -56,7 +56,7 @@ export function LoginPage() {
               С возвращением<span className="text-forest">.</span>
             </>
           }
-          subtitle="Войдите, чтобы управлять своими списками, задачами и ключами доступа."
+          subtitle="Войдите, чтобы управлять своими списками, задачами и ссылками-приглашениями."
         />
 
         <form onSubmit={handleSubmit} className="space-y-5" noValidate>

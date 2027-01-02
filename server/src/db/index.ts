@@ -4,13 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 
 export type Db = DatabaseSync;
 
-interface Migration {
+export interface Migration {
   version: number;
   name: string;
   sql: string;
 }
 
-const MIGRATIONS: Migration[] = [
+export const MIGRATIONS: Migration[] = [
   {
     version: 1,
     name: 'initial_schema',
@@ -113,6 +113,48 @@ const MIGRATIONS: Migration[] = [
       );
 
       CREATE INDEX idx_tasks_list_position ON tasks(todo_list_id, position);
+    `,
+  },
+  {
+    version: 4,
+    name: 'invite_links_and_parent_members',
+    sql: `
+      CREATE TABLE invite_links (
+        id TEXT PRIMARY KEY,
+        todo_list_id TEXT NOT NULL REFERENCES todo_lists(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('guest', 'parent')),
+        token_hash TEXT NOT NULL UNIQUE,
+        token_enc TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX idx_invites_list ON invite_links(todo_list_id, revoked_at);
+      CREATE INDEX idx_invites_creator ON invite_links(created_by_user_id);
+
+      CREATE TABLE list_members (
+        id TEXT PRIMARY KEY,
+        todo_list_id TEXT NOT NULL REFERENCES todo_lists(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'parent' CHECK (role IN ('parent')),
+        source_link_id TEXT REFERENCES invite_links(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        revoked_at TEXT,
+        UNIQUE (todo_list_id, user_id)
+      );
+      CREATE INDEX idx_members_user ON list_members(user_id);
+      CREATE INDEX idx_members_list ON list_members(todo_list_id, revoked_at);
+
+      INSERT INTO list_members (
+        id, todo_list_id, user_id, role, source_link_id, created_at, updated_at, revoked_at
+      )
+      SELECT
+        lower(hex(randomblob(16))), todo_list_id, user_id, 'parent', NULL, created_at, updated_at, revoked_at
+      FROM list_access
+      WHERE role = 'editor';
+
+      DROP TABLE list_access;
     `,
   },
 ];

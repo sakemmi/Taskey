@@ -1,6 +1,8 @@
 (function () {
   try {
-    var stored = window.localStorage.getItem('taskey-theme');
+    var stored =
+      window.localStorage.getItem('taski-theme') ||
+      window.localStorage.getItem('taskey-theme');
     var theme =
       stored === 'light' || stored === 'dark'
         ? stored

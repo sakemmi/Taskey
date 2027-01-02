@@ -14,7 +14,7 @@ interface Bucket {
 
 /**
  * Простой ограничитель частоты запросов в памяти процесса.
- * Защищает вход, регистрацию, восстановление пароля и подбор ключей.
+ * Защищает вход, регистрацию, восстановление пароля и подбор ссылок-приглашений.
  */
 export function createRateLimiter(options: RateLimiterOptions): RequestHandler {
   const buckets = new Map<string, Bucket>();

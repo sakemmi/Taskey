@@ -1,18 +1,15 @@
 import { Router } from 'express';
-import type { RequestHandler } from 'express';
 import { createRequireAuth } from '../middleware/auth.js';
-import { createRateLimiter } from '../middleware/rateLimit.js';
 import type { AuthService } from '../services/authService.js';
 import { listMetaFromAccess } from '../services/listService.js';
 import type { ListService } from '../services/listService.js';
 import type { TaskService } from '../services/taskService.js';
 import {
+  createInviteSchema,
   createListSchema,
   createTaskSchema,
   idSchema,
   parseInput,
-  regenerateKeysSchema,
-  redeemKeySchema,
   renameListSchema,
   reorderListsSchema,
   taskQuerySchema,
@@ -81,21 +78,31 @@ export function createListsRouter(deps: ListRouterDeps): Router {
     res.status(204).end();
   });
 
-  router.get('/:listId/keys', (req, res) => {
+  router.get('/:listId/invites', (req, res) => {
     const userId = req.auth!.user.id;
     const listId = parseInput(idSchema, req.params.listId);
-    listService.requireAccess(userId, listId, 'owner');
+    listService.requireAccess(userId, listId, 'edit');
     res.setHeader('Cache-Control', 'no-store');
-    res.json(listService.getKeys(listId));
+    res.json({ invites: listService.listInvites(userId, listId) });
   });
 
-  router.post('/:listId/keys/regenerate', (req, res) => {
+  router.post('/:listId/invites', (req, res) => {
     const userId = req.auth!.user.id;
     const listId = parseInput(idSchema, req.params.listId);
-    listService.requireAccess(userId, listId, 'owner');
-    const input = parseInput(regenerateKeysSchema, req.body);
+    listService.requireAccess(userId, listId, 'edit');
+    const input = parseInput(createInviteSchema, req.body);
+    const invite = listService.createInvite(userId, listId, input.kind);
     res.setHeader('Cache-Control', 'no-store');
-    res.json(listService.regenerateKeys(listId, input.keyType));
+    res.status(201).json({ invite });
+  });
+
+  router.delete('/:listId/invites/:inviteId', (req, res) => {
+    const userId = req.auth!.user.id;
+    const listId = parseInput(idSchema, req.params.listId);
+    const inviteId = parseInput(idSchema, req.params.inviteId);
+    listService.requireAccess(userId, listId, 'edit');
+    listService.revokeInvite(userId, listId, inviteId);
+    res.json({ invites: listService.listInvites(userId, listId) });
   });
 
   router.get('/:listId/connections', (req, res) => {
@@ -160,24 +167,5 @@ export function createListsRouter(deps: ListRouterDeps): Router {
     res.status(204).end();
   });
 
-  return router;
-}
-
-export function createAccessRouter(deps: {
-  authService: AuthService;
-  listService: ListService;
-}): Router {
-  const router = Router();
-  router.use(createRequireAuth(deps.authService));
-  const redeemLimiter: RequestHandler = createRateLimiter({
-    windowMs: 5 * 60 * 1000,
-    max: 40,
-    keyFn: (req) => `redeem:${req.auth?.user.id ?? req.ip ?? 'unknown'}`,
-  });
-  router.post('/redeem', redeemLimiter, (req, res) => {
-    const input = parseInput(redeemKeySchema, req.body);
-    const result = deps.listService.redeemKey(req.auth!.user.id, input.key);
-    res.json(result);
-  });
   return router;
 }

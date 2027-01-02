@@ -10,7 +10,8 @@ import type { ReactNode } from 'react';
 
 export type Theme = 'light' | 'dark';
 
-export const THEME_STORAGE_KEY = 'taskey-theme';
+export const THEME_STORAGE_KEY = 'taski-theme';
+const LEGACY_THEME_STORAGE_KEY = 'taskey-theme';
 
 interface ThemeContextValue {
   theme: Theme;
@@ -25,7 +26,9 @@ function systemTheme(): Theme {
 
 function readStoredTheme(): Theme | null {
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    const stored =
+      window.localStorage.getItem(THEME_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
     return stored === 'light' || stored === 'dark' ? stored : null;
   } catch {
     return null;
@@ -58,6 +61,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       const next: Theme = current === 'dark' ? 'light' : 'dark';
       try {
         window.localStorage.setItem(THEME_STORAGE_KEY, next);
+        window.localStorage.removeItem(LEGACY_THEME_STORAGE_KEY);
       } catch {
         // Приватный режим или запрет storage: тема продолжит работать в памяти вкладки.
       }

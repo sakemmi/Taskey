@@ -4,15 +4,14 @@ export interface User {
   createdAt: string;
 }
 
-export type ListRole = 'owner' | 'editor' | 'viewer';
-export type AccessSource = 'owner' | 'parent' | 'share';
+export type ListRole = 'owner' | 'parent';
+export type InviteKind = 'guest' | 'parent';
 
 export interface ListMeta {
   id: string;
   title: string;
   role: ListRole;
   isOwner: boolean;
-  accessSource: AccessSource;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,22 +58,47 @@ export interface ListResponse {
   tasks: Task[];
 }
 
-export interface KeysResponse {
-  parentKey: string;
-  shareKey: string;
+export interface Invite {
+  id: string;
+  kind: InviteKind;
+  path: string;
+  createdAt: string;
+  createdByEmail: string;
+  createdByMe: boolean;
 }
 
-export interface RedemptionResult {
+export interface GuestListInfo {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GuestInviteResponse {
+  kind: 'guest';
+  list: GuestListInfo;
+  stats: TaskStats;
+  tasks: Task[];
+}
+
+export interface ParentInviteResponse {
+  kind: 'parent';
+  list: { title: string };
+}
+
+export type InviteResolution = GuestInviteResponse | ParentInviteResponse;
+
+export interface AcceptInviteResponse {
   listId: string;
   title: string;
-  role: ListRole;
+  role: 'owner' | 'parent';
 }
 
 export interface Connection {
   userId: string;
   email: string;
-  role: 'editor' | 'viewer';
-  keyType: 'parent' | 'share';
+  role: 'parent';
+  linkId: string | null;
   connectedAt: string;
   updatedAt: string;
   revokedAt: string | null;
